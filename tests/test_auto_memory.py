@@ -1001,3 +1001,26 @@ def test_mcp_error_text_prefers_server_detail():
     exc = httpx.HTTPStatusError("Client error", request=request, response=response)
     assert mcp_server._error_text(exc) == "403: maintained by alice"
     assert mcp_server._error_text(ValueError("plain")) == "plain"
+
+
+def test_background_flush_job_is_passed_as_an_argument_not_a_file(tmp_path, project, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    launched: list[list[str]] = []
+    monkeypatch.setattr(claude_code.subprocess, "Popen",
+                        lambda argv, **kw: launched.append(argv))
+    claude_code.spawn_flush(
+        {"session_id": "s1", "transcript_path": "/t.jsonl", "cwd": str(tmp_path),
+         "prompt": "my password is hunter2"}, 250,
+    )
+    job = json.loads(launched[0][-1])
+    assert job == {"session_id": "s1", "transcript_path": "/t.jsonl",
+                   "cwd": str(tmp_path), "min_chars": 250}
+    assert not list(claude_code.state_dir().glob("pending-*"))
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(claude_code, "_project_for", lambda payload: project)
+    monkeypatch.setattr(claude_code, "flush",
+                        lambda payload, proj, min_chars: seen.append((payload, min_chars)) or 0)
+    claude_code.run_background_flush(launched[0][-1])
+    assert seen == [({"session_id": "s1", "transcript_path": "/t.jsonl",
+                      "cwd": str(tmp_path)}, 250)]

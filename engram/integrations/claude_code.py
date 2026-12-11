@@ -468,11 +468,14 @@ def pending_chars(payload: dict[str, Any]) -> int:
 
 def spawn_flush(payload: dict[str, Any], min_chars: int) -> None:
     """Commit in a detached process so the session never waits on the LLM."""
-    path = state_dir() / f"pending-{os.getpid()}-{int(time.time() * 1000)}.json"
-    # Only what the background flush needs to find the transcript: never the
-    # prompt or any other content of the hook payload.
-    job = {key: payload.get(key) for key in ("session_id", "transcript_path", "cwd")}
-    path.write_text(json.dumps({"payload": job, "min_chars": min_chars}), encoding="utf-8")
+    # The background process gets only what it needs to find the transcript,
+    # as an argument: nothing from the hook payload is written to disk.
+    job = json.dumps({
+        "session_id": payload.get("session_id"),
+        "transcript_path": payload.get("transcript_path"),
+        "cwd": payload.get("cwd"),
+        "min_chars": min_chars,
+    })
     detach: dict[str, Any] = {"start_new_session": True}
     if os.name == "nt":  # pragma: no cover - Windows has no sessions
         detach = {"creationflags": (
@@ -481,20 +484,15 @@ def spawn_flush(payload: dict[str, Any], min_chars: int) -> None:
         )}
     with open(state_dir() / "hooks.log", "a", encoding="utf-8") as log:
         subprocess.Popen(
-            [sys.executable, "-m", "engram.cli", "hook", "_flush", str(path)],
+            [sys.executable, "-m", "engram.cli", "hook", "_flush", job],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             cwd=payload.get("cwd") or None, **detach,
         )
 
 
-def run_background_flush(job_file: str) -> None:
-    path = Path(job_file)
-    try:
-        job = json.loads(path.read_text(encoding="utf-8"))
-    finally:
-        with contextlib.suppress(OSError):
-            path.unlink()
-    payload = job["payload"]
+def run_background_flush(job_json: str) -> None:
+    job = json.loads(job_json)
+    payload = {key: job.get(key) for key in ("session_id", "transcript_path", "cwd")}
     project = _project_for(payload)
     if project is None:
         return
