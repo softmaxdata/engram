@@ -6,6 +6,21 @@ Engram stores agent context as atomic knowledge **bullets** in a concept graph �
 
 Inspired by how the human brain stores and retrieves memory — associative recall, schema formation, reconsolidation, active forgetting, and consolidation — and by three lines of recent agent-memory research: [Agentic Context Engineering (ACE)](https://arxiv.org/abs/2510.04618), [Dynamic Cheatsheet (DC)](https://arxiv.org/abs/2504.07952), and [Mem-α](https://arxiv.org/abs/2509.25911). Every other agent memory product is building a filing cabinet. Engram is building something that learns.
 
+> **New in 0.6**
+> - **[Team memory](docs/team-memory.md):** share a playbook (onboarding steps,
+>   brand philosophy, how you run ads) that every project recalls. One person
+>   maintains it and everyone else pulls it, live via linked contexts or as
+>   versioned packs. Markdown playbooks import in one command.
+> - **[Automatic memory](docs/automatic-memory.md):** in an Engram project,
+>   Claude Code recalls and saves on its own through hooks
+>   (`engram init --claude`). MCP clients and ChatGPT get instructions to
+>   remember without being asked, and the SDK's `MemorySession` does it for
+>   your own agents.
+> - **[ChatGPT](docs/chatgpt.md):** a ready-made Custom GPT Actions schema and
+>   MCP over HTTP at `/mcp`, plus optional bearer-token protection.
+>
+> Full list and upgrade notes: [CHANGELOG.md](CHANGELOG.md).
+
 ## Why bother and why Engram?
 
 Current AI agent frameworks store context as raw text, summaries, or vector chunks. This leads to:
@@ -154,11 +169,14 @@ ENGRAM_CURATOR_SLOW_PATH_MODEL=claude-haiku-4-5  # For complex conflicts
 # ─── Embedding ──────────────────────────────────────────────
 ENGRAM_EMBEDDING_MODEL=text-embedding-3-small
 
-# Consolidation is invoked through the SDK or REST API.
-# This server does not schedule consolidation from environment variables.
+# Consolidation runs on demand via the SDK or REST API. Set this to also run
+# it in the background after every N commits to a context (0 = off).
+# ENGRAM_AUTO_CONSOLIDATE_EVERY=20
 
-# The OSS server has no built-in account authentication.
-# Cloud account/API-key authentication belongs to the hosted edition.
+# The OSS server has no user accounts. Set a shared bearer token before
+# exposing it beyond localhost (required for ChatGPT, see docs/chatgpt.md).
+# Per-user accounts and teams belong to the hosted edition.
+# ENGRAM_API_TOKEN=
 ```
 
 ### 2. Start the Server
@@ -369,6 +387,43 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Team Memory and Automatic Memory
+
+Turn any directory into an Engram project and memory takes care of itself:
+
+```bash
+engram serve &                                   # or plain `engram`
+cd ~/work/agency-playbook
+engram init --name "Agency Playbook"             # writes .engram.json
+engram pack markdown playbook.md                 # Markdown playbook -> memory
+
+cd ~/work/acme-campaign
+engram init --name "Acme" --link <playbook-id> --claude
+engram recall "how do we onboard a new client?"  # project + team playbook
+```
+
+* **Shared playbooks.** `--link` makes every recall in the Acme project
+  include the playbook's memories, labelled `[Agency Playbook] …` and ranked
+  with Acme's own. Set `maintainers` on the playbook so only its owners can
+  change it. Packs (`engram pack export/import`) carry memory across servers
+  and orgs, and re-pulling updates in place. → [docs/team-memory.md](docs/team-memory.md)
+* **Automatic capture.** With `--claude`, Claude Code hooks inject relevant
+  memory at session start and on each prompt, and save the conversation in
+  the background, so no tool call or "remember this" is needed. Secrets are
+  redacted first. → [docs/automatic-memory.md](docs/automatic-memory.md)
+* **Your own agents** get the same behavior from `engram.session(...)`:
+
+```python
+async with engram.session(context_id, agent_id="support-bot") as memory:
+    context = await memory.recall(user_message)
+    reply = await llm(system=context, user=user_message)
+    memory.add("user", user_message)
+    memory.add("assistant", reply)        # committed automatically
+```
+
+Other commands: `engram status`, `engram link/unlink <id>`,
+`engram remember "…"`, `engram install claude`, `engram mcp`.
 
 ## LangGraph Integration Example
 
@@ -708,6 +763,16 @@ Capacity management with pressure levels:
 | `/contexts` | POST | Create a new context with intent anchor |
 | `/contexts` | GET | List contexts (with bullet/schema counts) |
 | `/contexts/{id}` | GET | Get context metadata |
+| `/contexts/{id}` | PATCH | Update name, description, linked contexts, maintainers |
+
+### Team Sharing & Packs
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/contexts/{id}/export` | GET | Export a portable memory pack |
+| `/contexts/{id}/import` | POST | Import or re-pull a pack (idempotent; prunes removed bullets) |
+| `/contexts/{id}/import-markdown` | POST | Import or sync a Markdown playbook |
+| `/contexts/from-pack` | POST | Create a context from a pack |
 
 ### Ingestion (Writing)
 
@@ -724,7 +789,9 @@ Capacity management with pressure levels:
 | Endpoint | Method | Description |
 |---|---|---|
 | `/contexts/{id}/materialize` | POST | Materialize context (returns materialization_id) |
-| `/contexts/{id}/recall` | POST | Quick recall (simplified materialize) |
+| `/contexts/{id}/recall` | POST | Quick recall: rendered context + `materialization_id` receipt |
+
+Both include linked team contexts unless `"include_linked": false`.
 
 ### Delta History & Rollback
 
@@ -765,6 +832,8 @@ Capacity management with pressure levels:
 | `/contexts/{id}/health` | GET | Health metrics (avg salience, stale count, schemas, capacity) |
 | `/contexts/{id}/activity` | GET | View activity ledger |
 | `/health` | GET | Server health check |
+| `/mcp` | GET/POST | MCP over streamable HTTP (with the `mcp` extra) |
+| `/openapi/chatgpt-actions.json` | GET | Trimmed OpenAPI schema for a Custom GPT's Actions |
 
 ## Integrations
 
@@ -824,6 +893,20 @@ Tools: `engram_list_contexts`, `engram_recall`, `engram_commit`, `engram_decide`
 `engram_health`, `engram_create_context`; the original unprefixed tools remain
 available. Ask Claude to list your contexts to verify an actual API call.
 
+The server sends instructions that make the model recall before answering and
+save as it goes, without being asked. Run the bridge inside an Engram project
+(or set `ENGRAM_CONTEXT_ID`) and `context_id` becomes optional. In Claude Code
+the simplest setup is `engram init --claude`, which installs the MCP server
+**and** the automatic-memory hooks. See
+[docs/automatic-memory.md](docs/automatic-memory.md).
+
+Remote MCP clients can skip the bridge and connect to `http://<host>:5820/mcp`.
+
+### ChatGPT
+
+Import `https://<your-host>/openapi/chatgpt-actions.json` as a Custom GPT
+Action, or add `/mcp` as a connector. See [docs/chatgpt.md](docs/chatgpt.md).
+
 ### OpenAI Function Calling
 
 ```python
@@ -835,6 +918,11 @@ handler = EngramToolHandler(engram, default_agent_id="my-gpt-agent")
 # Pass tools to your OpenAI agent, handle calls with:
 result = await handler.handle_tool_call(function_name, arguments)
 ```
+
+For automatic use, bind a context and add the memory instructions:
+`get_engram_tools(default_context_id=ctx)`,
+`EngramToolHandler(engram, default_context_id=ctx)` and
+`openai_tools.system_prompt(ctx)` in your system message.
 
 ## Data Model
 
@@ -896,6 +984,8 @@ All settings via environment variables or `.env` file:
 | **LLM API Keys** | | |
 | `ANTHROPIC_API_KEY` | — | For Reflector + Curator (server-side only) |
 | `OPENAI_API_KEY` | — | For embeddings (server-side only) |
+| `ENGRAM_LLM_API_BASE` | — | Base URL for a LiteLLM proxy/gateway, OpenAI-compatible server or remote Ollama (`http://gateway:4000`, `http://host:11434`). With a gateway, also point `ENGRAM_REFLECTOR_MODEL` and `ENGRAM_CURATOR_SLOW_PATH_MODEL` at models it serves |
+| `ENGRAM_EMBEDDING_API_BASE` | — | Base URL for the embedding endpoint (set it too when embeddings go through the same gateway) |
 | **Canonical Reflector** | | |
 | `ENGRAM_REFLECTOR_MODEL` | `claude-haiku-4-5` | Model that processes ALL raw input |
 | `ENGRAM_REFLECTOR_PROMPT_VERSION` | `v1` | Reflector prompt iteration |
@@ -907,6 +997,17 @@ All settings via environment variables or `.env` file:
 | `ENGRAM_VALIDITY_GATE_MODEL` | `claude-haiku-4-5` | Model used by the validity gate when enabled |
 | **Embedding** | | |
 | `ENGRAM_EMBEDDING_MODEL` | `text-embedding-3-small` | For bullet similarity search **and** worked-example retrieval over the activity ledger |
+| **Access & automation (0.6)** | | |
+| `ENGRAM_API_TOKEN` | — | Shared bearer token required on every route except `/health` and the Actions schema |
+| `ENGRAM_AUTO_CONSOLIDATE_EVERY` | `0` | Consolidate a context in the background after every N commits (0 = off) |
+| `ENGRAM_MCP_HTTP` | `true` | Serve MCP over streamable HTTP at `/mcp` |
+| `ENGRAM_MCP_AGENT_ID` / `ENGRAM_MCP_ACTOR` | `mcp-http` / — | Agent id and actor for writes through `/mcp` |
+| `ENGRAM_PUBLIC_URL` | — | Public base URL advertised in the ChatGPT Actions schema |
+| **Clients (CLI, SDK, hooks, MCP bridge)** | | |
+| `ENGRAM_API_URL` | `http://localhost:5820` | Server URL (overrides `.engram.json`) |
+| `ENGRAM_API_KEY` | — | Bearer token sent to the server |
+| `ENGRAM_ACTOR` | — | Your name, sent as `X-Engram-Actor` (checked against `maintainers`) |
+| `ENGRAM_CONTEXT_ID` | — | Default context (overrides `.engram.json`) |
 
 ## Development
 

@@ -35,6 +35,10 @@ from engram.storage.base import StorageBackend
 
 logger = logging.getLogger(__name__)
 
+# Most of the token budget that own + linked core memory may take together
+# when a context links team contexts (~4 characters per token).
+_LINKED_CORE_SHARE = 0.4
+
 RENDERER_MAP: dict[str, type[ContextRenderer]] = {
     "claude": ClaudeRenderer,
     "gpt": GPTRenderer,
@@ -43,6 +47,8 @@ RENDERER_MAP: dict[str, type[ContextRenderer]] = {
     "gpt-4o-mini": GPTRenderer,
     "o1": GPTRenderer,
     "o3": GPTRenderer,
+    "o4": GPTRenderer,
+    "chatgpt": GPTRenderer,
     "generic": GenericRenderer,
 }
 
@@ -95,6 +101,10 @@ def _mmr_order(
         )]
     ranked = sorted(bullets, key=lambda b: relevance.get(b.id, 0.0), reverse=True)
     remaining = ranked[:candidate_cap]
+    # Candidates past the cap are not diversity-ranked, but they must still be
+    # offered to the renderer (in relevance order) so a large token budget can
+    # include them. Dropping them silently truncated recall at 64 bullets.
+    overflow = ranked[candidate_cap:]
     picked: list[Bullet] = []
     while remaining:
         best_idx = 0
@@ -113,7 +123,7 @@ def _mmr_order(
                 best_score = mmr
                 best_idx = i
         picked.append(remaining.pop(best_idx))
-    return picked
+    return picked + overflow
 
 
 class MaterializationEngine:
@@ -150,11 +160,13 @@ class MaterializationEngine:
         worked_example_limit: int = 2,
         include_usage_stats: bool = False,
         mmr_lambda: float = 0.7,
+        include_linked: bool = True,
     ) -> dict[str, Any]:
         """Materialize context from the graph.
 
         Returns dict with: materialization_id, rendered_text, bullets_included,
-        schemas_included, concepts_included, token_count, coverage_score
+        schemas_included, concepts_included, token_count, coverage_score,
+        linked_contexts (v0.6)
         """
         ctx_id_str = str(context_id)
 
@@ -167,6 +179,39 @@ class MaterializationEngine:
 
         # 2. Load bullets (primary v0.2 storage)
         all_bullets = await self.storage.list_bullets(ctx_id_str)
+        own_bullet_count = len(all_bullets)
+
+        # v0.6: team sharing — linked contexts contribute read-only memory.
+        # Links are one level deep, so cycles cannot recurse.
+        source_labels: dict[str, str] = {}
+        if include_linked and context_obj is not None:
+            shared_cores: list[str] = []
+            for linked_id in dict.fromkeys(context_obj.sharing.linked_context_ids):
+                if linked_id == ctx_id_str:
+                    continue
+                try:
+                    linked = await self.storage.get_context(uuid.UUID(linked_id))
+                except ValueError:
+                    linked = None
+                if linked is None:
+                    logger.warning("Linked context %s of %s not found", linked_id, ctx_id_str)
+                    continue
+                source_labels[linked_id] = linked.name
+                all_bullets.extend(await self.storage.list_bullets(linked_id))
+                if linked.core_memory:
+                    shared_cores.append(f"[{linked.name}] {linked.core_memory}")
+            if shared_cores:
+                # Core memory gets first claim on the budget, so cap what
+                # linked contexts add: the combined core memory stays within
+                # ~40% of the budget and bullets always keep room.
+                allowance = int(token_budget * _LINKED_CORE_SHARE * 4) - len(core_memory)
+                shared = "\n\n".join(shared_cores)
+                if len(shared) > allowance:
+                    shared = (
+                        shared[: allowance - 1].rstrip() + "…" if allowance > 40 else ""
+                    )
+                if shared:
+                    core_memory = "\n\n".join([core_memory, shared] if core_memory else [shared])
         if max_concept_age_days is not None:
             cutoff = _utcnow() - timedelta(days=max_concept_age_days)
             all_bullets = [b for b in all_bullets if b.created_at >= cutoff]
@@ -186,15 +231,40 @@ class MaterializationEngine:
 
         renderer = self._get_renderer(target_model)
 
-        # v0.5: fetch worked examples (DC-style nearest-prior-input retrieval).
+        # Embed the query once; scoring and worked-example retrieval share it.
         search_text = query or task or ""
+        query_embedding: list[float] | None = None
+        if search_text:
+            try:
+                query_embedding = await self.llm.embed(search_text)
+            except Exception as exc:
+                logger.warning("Query embedding failed: %s", exc)
+
+        # v0.5: fetch worked examples (DC-style nearest-prior-input retrieval).
         worked_examples: list[dict[str, str]] = []
-        if include_worked_examples and search_text:
+        if include_worked_examples and query_embedding is not None:
             worked_examples = await self._fetch_worked_examples(
                 ctx_id_str, search_text,
                 threshold=worked_example_threshold,
                 limit=worked_example_limit,
+                query_embedding=query_embedding,
             )
+
+        legacy_own: dict[str, Any] | None = None
+        if all_bullets and not own_bullet_count and all_concepts:
+            # A context that still holds only legacy concepts but links a team
+            # context: its own concepts must not vanish behind the linked
+            # bullets. Render them first with half the budget (intent and core
+            # memory go here), then the linked bullets with the rest.
+            legacy_own = await self._materialize_concepts(
+                context_id, all_concepts, intent, search_text,
+                focus_domains or [], recency_weight, include_decisions,
+                token_budget // 2, target_model, renderer,
+                core_memory=core_memory,
+                worked_examples=worked_examples,
+            )
+            intent, core_memory, worked_examples = None, "", []
+            token_budget = max(0, token_budget - legacy_own["token_count"])
 
         # If we have bullets, use bullet-based materialization
         if all_bullets:
@@ -206,6 +276,8 @@ class MaterializationEngine:
                 worked_examples=worked_examples,
                 include_usage_stats=include_usage_stats,
                 mmr_lambda=mmr_lambda,
+                query_embedding=query_embedding,
+                source_labels=source_labels,
             )
         elif all_concepts:
             # Fallback to legacy concept-based materialization
@@ -232,6 +304,12 @@ class MaterializationEngine:
             }
 
         # Save materialization record for reconsolidation tracking
+        if legacy_own is not None:
+            texts = [legacy_own["rendered_text"], result["rendered_text"]]
+            result["rendered_text"] = "\n\n".join(t for t in texts if t.strip())
+            result["concepts_included"] = legacy_own["concepts_included"]
+            result["token_count"] += legacy_own["token_count"]
+
         mat_record = MaterializationRecord(
             id=result["materialization_id"],
             context_id=ctx_id_str,
@@ -251,6 +329,7 @@ class MaterializationEngine:
         )
         await self.storage.add_activity(context_id, activity)
 
+        result["linked_contexts"] = list(source_labels)
         return result
 
     async def recall(
@@ -259,11 +338,13 @@ class MaterializationEngine:
         query: str,
         token_budget: int = 2000,
         target_model: str = "claude",
+        include_linked: bool = True,
     ) -> str:
         """Simplified materialization — returns just the rendered text."""
         result = await self.materialize(
             context_id=context_id, query=query,
             token_budget=token_budget, target_model=target_model,
+            include_linked=include_linked,
         )
         return result["rendered_text"]
 
@@ -278,13 +359,18 @@ class MaterializationEngine:
         worked_examples: list[dict[str, str]] | None = None,
         include_usage_stats: bool = False,
         mmr_lambda: float = 0.7,
+        query_embedding: list[float] | None = None,
+        source_labels: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Bullet-based materialization with effective salience ranking + MMR diversity."""
         mat_id = str(uuid.uuid4())
+        source_labels = source_labels or {}
 
         # Score bullets
         scores = await self._score_bullets(
             ctx_id_str, bullets, search_text, recency_weight, include_decisions,
+            query_embedding=query_embedding,
+            extra_context_ids=list(source_labels),
         )
 
         # MMR re-ordering: pick each next bullet to maximize relevance minus the
@@ -309,12 +395,13 @@ class MaterializationEngine:
             schema_ids_by_concept[concept.id] = schema.id
 
         for bullet in ordered_bullets:
+            label = source_labels.get(bullet.context_id or "")
             concept = ConceptNode(
                 type=self._bullet_type_to_concept_type(
                     bullet.bullet_type.value if hasattr(bullet.bullet_type, "value")
                     else str(bullet.bullet_type)
                 ),
-                content=bullet.content,
+                content=f"[{label}] {bullet.content}" if label else bullet.content,
                 salience=bullet.salience,
                 confidence=bullet.confidence,
             )
@@ -392,6 +479,8 @@ class MaterializationEngine:
     async def _score_bullets(
         self, context_id: str, bullets: list[Bullet],
         search_text: str, recency_weight: float, include_decisions: bool,
+        query_embedding: list[float] | None = None,
+        extra_context_ids: list[str] | None = None,
     ) -> dict[str, float]:
         """Score bullets by effective_salience, relevance, and recency."""
         scores: dict[str, float] = {}
@@ -399,12 +488,14 @@ class MaterializationEngine:
 
         if search_text:
             try:
-                query_embedding = await self.llm.embed(search_text)
-                similar = await self.storage.find_similar_bullets(
-                    context_id, query_embedding, limit=100, threshold=0.3,
-                )
-                for bullet, sim in similar:
-                    embedding_scores[bullet.id] = sim
+                if query_embedding is None:
+                    query_embedding = await self.llm.embed(search_text)
+                for cid in [context_id, *(extra_context_ids or [])]:
+                    similar = await self.storage.find_similar_bullets(
+                        cid, query_embedding, limit=100, threshold=0.3,
+                    )
+                    for bullet, sim in similar:
+                        embedding_scores[bullet.id] = sim
             except Exception as exc:
                 logger.warning("Embedding search failed: %s", exc)
 
@@ -478,6 +569,7 @@ class MaterializationEngine:
         search_text: str,
         threshold: float,
         limit: int,
+        query_embedding: list[float] | None = None,
     ) -> list[dict[str, str]]:
         """DC-inspired nearest-prior-input retrieval.
 
@@ -487,11 +579,12 @@ class MaterializationEngine:
         storage failures) are caught and logged so materialization still
         succeeds; unexpected errors propagate.
         """
-        try:
-            query_embedding = await self.llm.embed(search_text)
-        except LLMAdapterError as exc:
-            logger.warning("Worked-example query embedding failed: %s", exc)
-            return []
+        if query_embedding is None:
+            try:
+                query_embedding = await self.llm.embed(search_text)
+            except LLMAdapterError as exc:
+                logger.warning("Worked-example query embedding failed: %s", exc)
+                return []
 
         try:
             hits = await self.storage.find_similar_activities(

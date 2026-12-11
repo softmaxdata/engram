@@ -7,6 +7,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 
 from engram.core.models import MaterializeRequest, MaterializeResponse, RecallRequest
+from engram.redact import redact_secrets
 
 router = APIRouter()
 
@@ -28,8 +29,9 @@ async def materialize_context(
     engine = request.app.state.materialization
     result = await engine.materialize(
         context_id=context_id,
-        query=req.query,
-        task=req.task,
+        # The query is stored with the receipt: never persist pasted secrets.
+        query=redact_secrets(req.query) if req.query else req.query,
+        task=redact_secrets(req.task) if req.task else req.task,
         agent_role=req.agent_role,
         focus_domains=req.focus_domains,
         focus_sections=req.focus_sections,
@@ -45,6 +47,7 @@ async def materialize_context(
         worked_example_limit=req.worked_example_limit,
         include_usage_stats=req.include_usage_stats,
         mmr_lambda=req.mmr_lambda,
+        include_linked=req.include_linked,
     )
 
     return MaterializeResponse(
@@ -55,6 +58,7 @@ async def materialize_context(
         schemas_included=result.get("schemas_included", []),
         token_count=result["token_count"],
         coverage_score=result["coverage_score"],
+        linked_contexts=result.get("linked_contexts", []),
     )
 
 
@@ -62,17 +66,29 @@ async def materialize_context(
 async def recall_context(
     context_id: uuid.UUID, req: RecallRequest, request: Request
 ) -> dict:
-    """Quick recall — simplified materialization that returns just the rendered text."""
+    """Quick recall — simplified materialization.
+
+    Returns the rendered text plus the materialization receipt. Pass
+    ``materialization_id`` back with the next commit (and an outcome) so the
+    recalled memories are reinforced or weakened.
+    """
     storage = request.app.state.storage
     ctx = await storage.get_context(context_id)
     if ctx is None:
         raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
 
     engine = request.app.state.materialization
-    text = await engine.recall(
+    result = await engine.materialize(
         context_id=context_id,
-        query=req.query,
+        # The query is stored with the receipt: never persist pasted secrets.
+        query=redact_secrets(req.query) if req.query else req.query,
         token_budget=req.token_budget,
         target_model=req.target_model,
+        include_linked=req.include_linked,
     )
-    return {"context": text}
+    return {
+        "context": result["rendered_text"],
+        "materialization_id": result["materialization_id"],
+        "bullets_included": result.get("bullets_included", []),
+        "linked_contexts": result.get("linked_contexts", []),
+    }

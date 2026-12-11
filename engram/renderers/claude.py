@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from html import escape
+
 from engram.core.models import ConceptNode, ConceptType, IntentAnchor
 from engram.renderers.base import ContextRenderer
 
 
 class ClaudeRenderer(ContextRenderer):
     """Renders concept graph into XML-structured context for Claude."""
+
+    @staticmethod
+    def _text(value: str) -> str:
+        """Escape memory text so it cannot close or forge XML sections."""
+        return escape(value, quote=False)
 
     def render(
         self,
@@ -36,21 +43,21 @@ class ClaudeRenderer(ContextRenderer):
 
         if core_memory:
             sections.append("  <core_memory>")
-            sections.append(f"    {core_memory}")
+            sections.append(f"    {self._text(core_memory)}")
             sections.append("  </core_memory>")
 
         if intent:
             sections.append("  <intent>")
-            sections.append(f"    <objective>{intent.objective}</objective>")
+            sections.append(f"    <objective>{self._text(intent.objective)}</objective>")
             if intent.success_criteria:
                 sections.append("    <success_criteria>")
                 for sc in intent.success_criteria:
-                    sections.append(f"      <criterion>{sc}</criterion>")
+                    sections.append(f"      <criterion>{self._text(sc)}</criterion>")
                 sections.append("    </success_criteria>")
             if intent.constraints:
                 sections.append("    <constraints>")
                 for c in intent.constraints:
-                    sections.append(f"      <constraint>{c}</constraint>")
+                    sections.append(f"      <constraint>{self._text(c)}</constraint>")
                 sections.append("    </constraints>")
             sections.append("  </intent>")
 
@@ -62,6 +69,8 @@ class ClaudeRenderer(ContextRenderer):
         goals = [c for c in concepts if c.type == ConceptType.GOAL]
         procedures = [c for c in concepts if c.type == ConceptType.PROCEDURE]
         observations = [c for c in concepts if c.type == ConceptType.OBSERVATION]
+        principles = [c for c in concepts if c.type == ConceptType.PATTERN]
+        preferences = [c for c in concepts if c.type == ConceptType.PREFERENCE]
         other = [
             c
             for c in concepts
@@ -74,16 +83,20 @@ class ClaudeRenderer(ContextRenderer):
                 ConceptType.GOAL,
                 ConceptType.PROCEDURE,
                 ConceptType.OBSERVATION,
+                ConceptType.PATTERN,
+                ConceptType.PREFERENCE,
             }
         ]
 
         for section_name, section_concepts in [
+            ("principles", principles),
             ("key_decisions", decisions),
             ("relevant_facts", facts),
             ("active_constraints", constraints),
             ("entities", entities),
             ("goals", goals),
             ("procedures", procedures),
+            ("preferences", preferences),
             ("observations", observations),
             ("other", other),
         ]:
@@ -103,9 +116,11 @@ class ClaudeRenderer(ContextRenderer):
                 inp = (ex.get("input") or "").strip()
                 out = (ex.get("output") or "").strip()
                 if inp:
-                    sections.append(f"      <input>{inp}</input>")
+                    sections.append(f"      <input>{self._text(inp)}</input>")
                 if out:
-                    sections.append(f"      <bullets_produced>{out}</bullets_produced>")
+                    sections.append(
+                        f"      <bullets_produced>{self._text(out)}</bullets_produced>"
+                    )
                 sections.append("    </example>")
             sections.append("  </worked_examples>")
 
@@ -123,8 +138,12 @@ class ClaudeRenderer(ContextRenderer):
         lines = [f"  <{name}>"]
         for c in concepts:
             confidence = f' confidence="{c.confidence:.1f}"' if c.confidence < 1.0 else ""
-            tags = f' tags="{",".join(c.domain_tags)}"' if c.domain_tags else ""
-            suffix = self._usage_suffix(c, usage_stats)
-            lines.append(f"    <concept{confidence}{tags}>{c.content}{suffix}</concept>")
+            tags = (
+                f' tags="{escape(",".join(c.domain_tags), quote=True)}"' if c.domain_tags else ""
+            )
+            suffix = self._text(self._usage_suffix(c, usage_stats))
+            lines.append(
+                f"    <concept{confidence}{tags}>{self._text(c.content)}{suffix}</concept>"
+            )
         lines.append(f"  </{name}>")
         return "\n".join(lines)
