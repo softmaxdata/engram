@@ -320,10 +320,43 @@ _TYPE_TAG = re.compile(
     r"^\[(fact|decision|strategy|warning|procedure|exception|principle|episodic)\]\s*",
     re.IGNORECASE,
 )
-_LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
-_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_RULE = re.compile(r"^([-*_])(\s*\1){2,}$")
 _TABLE_DIVIDER = re.compile(r"^:?-{2,}:?$")
+# Inline markup. Every quantifier is bounded and every class excludes its own
+# delimiter, so matching stays linear on hostile input (Markdown arrives over
+# the API).
+_BOLD = re.compile(r"\*\*([^*\n]{1,500})\*\*|__([^_\n]{1,500})__")
+_CODE = re.compile(r"`([^`\n]{1,500})`")
+_LINK = re.compile(r"\[([^\[\]\n]{1,300})\]\(([^()\s]{1,1000})\)")
+
+
+def _parse_heading(raw: str) -> tuple[int, str] | None:
+    """``## Title ##`` -> (2, "Title"). Parsed by hand: no backtracking."""
+    level = len(raw) - len(raw.lstrip("#"))
+    if not 1 <= level <= 6 or len(raw) == level or not raw[level].isspace():
+        return None
+    return level, raw[level:].strip().rstrip("#").rstrip()
+
+
+def _parse_list_item(raw: str) -> tuple[int, str, str] | None:
+    """``  - text`` / ``1. text`` -> (indent, marker, text)."""
+    body = raw.lstrip()
+    indent = len(raw[: len(raw) - len(body)].expandtabs(4))
+    if body[:1] in ("-", "*", "+"):
+        marker, rest = body[0], body[1:]
+    else:
+        digits = len(body) - len(body.lstrip("0123456789"))
+        if not 1 <= digits <= 9 or body[digits:digits + 1] not in (".", ")"):
+            return None
+        marker, rest = body[:digits + 1], body[digits + 1:]
+    if not rest[:1].isspace():
+        return None
+    return indent, marker, rest.strip()
+
+
+def _is_rule(stripped: str) -> bool:
+    """A horizontal rule: three or more of the same ``-``, ``*`` or ``_``."""
+    marks = stripped.replace(" ", "").replace("\t", "")
+    return len(marks) >= 3 and marks[0] in "-*_" and marks == marks[0] * len(marks)
 
 _SECTION_HINTS: list[tuple[re.Pattern[str], BulletType]] = [
     (re.compile(r"principle|philosoph|value|belief|voice|tone|brand", re.I), BulletType.PRINCIPLE),
@@ -342,10 +375,10 @@ def slugify(text: str) -> str:
 
 
 def _clean_inline(text: str) -> str:
-    text = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = _BOLD.sub(lambda m: m.group(1) or m.group(2), text)
+    text = _CODE.sub(r"\1", text)
+    text = _LINK.sub(r"\1 (\2)", text)
+    return " ".join(text.split())
 
 
 def _classify(text: str, section_type: BulletType | None, numbered: bool) -> tuple[str, BulletType]:
@@ -423,11 +456,11 @@ def markdown_to_pack(
             continue
         if in_fence:
             continue
-        heading = _HEADING.match(raw)
+        heading = _parse_heading(raw)
         if heading:
             flush_paragraph()
             flush_item()
-            level, text = len(heading.group(1)), _clean_inline(heading.group(2))
+            level, text = heading[0], _clean_inline(heading[1])
             if level == 1 and title is None:
                 title = text
                 continue
@@ -435,7 +468,7 @@ def markdown_to_pack(
             section_type = next((t for rx, t in _SECTION_HINTS if rx.search(text)), None)
             continue
         stripped = raw.strip()
-        if _RULE.match(stripped):  # horizontal rule: a break, not content
+        if _is_rule(stripped):  # horizontal rule: a break, not content
             flush_paragraph()
             flush_item()
             table_header = None
@@ -458,10 +491,10 @@ def markdown_to_pack(
                 items.append((section, content, btype))
             continue
         table_header = None
-        item = _LIST_ITEM.match(raw)
+        item = _parse_list_item(raw)
         if item:
             flush_paragraph()
-            indent, marker, text = len(item.group(1).expandtabs(4)), item.group(2), item.group(3)
+            indent, marker, text = item
             if indent >= 2 and current_item is not None:
                 current_item["children"].append(_clean_inline(text))  # type: ignore[union-attr]
                 continue

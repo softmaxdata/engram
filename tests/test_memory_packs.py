@@ -237,3 +237,33 @@ async def test_consolidation_keeps_pack_bullets_so_pulls_stay_stable(api, v06_ap
     assert [bool(b.origin) for b in active] == [True]
     again = (await api.post(f"/contexts/{ctx}/import-markdown", json=body)).json()
     assert (again["added"], again["updated"]) == (0, 0)
+
+
+def test_markdown_parsing_is_linear_on_hostile_input():
+    import time
+
+    hostile = "\n".join([
+        "# " + " " * 20000 + "x #",
+        "* " + "  " * 20000,
+        "[" * 5000 + "](" * 5000,
+        "**" * 10000,
+        "- " + "[a](" * 5000,
+    ])
+    start = time.perf_counter()
+    markdown_to_pack(hostile, pack_id="md:hostile")
+    assert time.perf_counter() - start < 2.0
+
+
+def test_markdown_inline_and_structure_still_parse():
+    pack = markdown_to_pack(
+        "# Title ##\n\n## Steps ##\n1) First **bold** step with `code`\n"
+        "  - see [docs](https://example.com/x)\n+ Plus item\n\n_ _ _\n\n#NotAHeading\n",
+        pack_id="md:x",
+    )
+    assert pack.name == "Title"
+    contents = [b.content for b in pack.bullets]
+    assert contents == [
+        "First bold step with code: see docs (https://example.com/x)",
+        "Plus item", "#NotAHeading",
+    ]
+    assert {b.section for b in pack.bullets} == {"steps"}

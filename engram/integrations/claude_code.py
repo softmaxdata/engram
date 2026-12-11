@@ -77,7 +77,8 @@ _NOISE_BLOCKS = re.compile(
 def state_dir() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     path = base / "engram" / "claude-code"
-    path.mkdir(parents=True, exist_ok=True)
+    # Private to the user: session state and the hook log live here.
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
 
@@ -468,8 +469,10 @@ def pending_chars(payload: dict[str, Any]) -> int:
 def spawn_flush(payload: dict[str, Any], min_chars: int) -> None:
     """Commit in a detached process so the session never waits on the LLM."""
     path = state_dir() / f"pending-{os.getpid()}-{int(time.time() * 1000)}.json"
-    path.write_text(json.dumps({"payload": payload, "min_chars": min_chars}),
-                    encoding="utf-8")
+    # Only what the background flush needs to find the transcript: never the
+    # prompt or any other content of the hook payload.
+    job = {key: payload.get(key) for key in ("session_id", "transcript_path", "cwd")}
+    path.write_text(json.dumps({"payload": job, "min_chars": min_chars}), encoding="utf-8")
     detach: dict[str, Any] = {"start_new_session": True}
     if os.name == "nt":  # pragma: no cover - Windows has no sessions
         detach = {"creationflags": (
