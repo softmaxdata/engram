@@ -16,6 +16,7 @@ Coverage:
 from __future__ import annotations
 
 import json
+import zlib
 
 import pytest
 
@@ -25,7 +26,6 @@ from engram.core.materialization import MaterializationEngine, _mmr_order
 from engram.core.models import (
     Bullet,
     BulletType,
-    ContentType,
     Context,
     IntentAnchor,
 )
@@ -50,7 +50,7 @@ class StubLLM(LLMAdapter):
     async def embed(self, text):
         vec = [0.0] * 64
         for word in text.lower().split():
-            vec[hash(word) % 64] += 1.0
+            vec[zlib.crc32(word.encode()) % 64] += 1.0
         import math
         norm = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / norm for x in vec]
