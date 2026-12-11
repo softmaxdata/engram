@@ -121,15 +121,15 @@ class DeltaEngine:
 
                 case DeltaOpType.UPDATE_BULLET:
                     await self._apply_update_bullet(op)
-                    updated += 1
+                    updated += 0 if self._was_noop(op) else 1
 
                 case DeltaOpType.REMOVE_BULLET:
                     await self._apply_remove_bullet(op)
-                    removed += 1
+                    removed += 0 if self._was_noop(op) else 1
 
                 case DeltaOpType.MERGE_BULLETS:
                     await self._apply_merge_bullets(batch.context_id, op)
-                    merged += 1
+                    merged += 1 if (op.rollback_state or {}).get("bullets") else 0
 
                 case DeltaOpType.ADD_SCHEMA:
                     await self._apply_add_schema(batch.context_id, op)
@@ -156,6 +156,11 @@ class DeltaEngine:
 
         return batch
 
+    @staticmethod
+    def _was_noop(op: DeltaOperation) -> bool:
+        """True when an op found nothing to change (e.g. a missing target)."""
+        return (op.rollback_state or {}).get("noop") is True
+
     async def rollback_batch(self, delta_batch_id: str) -> bool:
         batch = await self.storage.get_delta_batch(delta_batch_id)
         if batch is None:
@@ -163,11 +168,30 @@ class DeltaEngine:
         async with self.storage.transaction(batch.context_id) as tx:
             return await DeltaEngine(tx)._rollback_batch(delta_batch_id)
 
+    @staticmethod
+    def rollback_trigger(delta_batch_id: str) -> str:
+        return f"rollback:{delta_batch_id}"
+
+    async def is_rolled_back(self, context_id: str, delta_batch_id: str) -> bool:
+        """Whether a rollback marker batch exists for ``delta_batch_id``."""
+        return await self.storage.delta_batch_trigger_exists(
+            context_id, self.rollback_trigger(delta_batch_id),
+        )
+
     async def _rollback_batch(self, delta_batch_id: str) -> bool:
-        """Roll back a delta batch by applying inverse operations."""
+        """Roll back a delta batch by applying inverse operations.
+
+        A rollback is recorded as an (empty) marker batch so it appears in the
+        audit trail and /sync, and so a second rollback of the same batch is a
+        no-op instead of re-applying a stale snapshot over newer changes.
+        """
         batch = await self.storage.get_delta_batch(delta_batch_id)
         if batch is None:
             return False
+        if batch.trigger.startswith("rollback:"):
+            return False
+        if await self.is_rolled_back(batch.context_id, delta_batch_id):
+            return True
 
         # Preflight every inverse before any write. Historical records may
         # lack generated identities or snapshots; partial rollback is unsafe.
@@ -243,6 +267,8 @@ class DeltaEngine:
                             bullet.salience = snapshot.get("salience", bullet.salience)
                             bullet.confidence = snapshot.get("confidence", bullet.confidence)
                             bullet.section = snapshot.get("section", bullet.section)
+                            if snapshot.get("bullet_type"):
+                                bullet.bullet_type = BulletType(snapshot["bullet_type"])
                             await self.storage.update_bullet(bullet)
 
                 case DeltaOpType.REMOVE_BULLET:
@@ -293,6 +319,10 @@ class DeltaEngine:
                                 setattr(bullet, field, previous[field])
                         await self.storage.update_bullet(bullet)
 
+        await self.storage.save_delta_batch(DeltaBatch(
+            context_id=batch.context_id,
+            trigger=self.rollback_trigger(delta_batch_id),
+        ))
         return True
 
     async def _apply_add_bullet(self, context_id: str, op: DeltaOperation) -> None:
@@ -317,6 +347,7 @@ class DeltaEngine:
             confidence=op.confidence,
             source_session=op.session_id,
             source_agent=op.agent_id,
+            origin=op.origin,
         )
         await self.storage.add_bullet(context_id, bullet)
 
@@ -337,6 +368,7 @@ class DeltaEngine:
             "salience": bullet.salience,
             "confidence": bullet.confidence,
             "section": bullet.section,
+            "bullet_type": bullet.bullet_type.value,
         }
 
         if op.content is not None:
@@ -348,7 +380,15 @@ class DeltaEngine:
             bullet.embedding = op.embedding
         if op.section is not None:
             bullet.section = op.section
-        if op.confidence is not None:
+        if op.bullet_type is not None:
+            try:
+                bullet.bullet_type = BulletType(op.bullet_type)
+            except ValueError:
+                logger.warning("Ignoring unknown bullet_type %r in update", op.bullet_type)
+        # DeltaOperation.confidence defaults to 0.5, so only apply it when the
+        # caller set it explicitly; otherwise every content-only update would
+        # silently reset the bullet's confidence.
+        if op.confidence is not None and "confidence" in op.model_fields_set:
             bullet.confidence = op.confidence
         await self.storage.update_bullet(bullet)
 
@@ -393,8 +433,10 @@ class DeltaEngine:
             }
         }
 
-        # Keep the bullet with highest salience, deactivate others
-        best = max(bullets_to_merge, key=lambda b: b.salience)
+        # Keep the bullet with highest salience, deactivate others. A bullet
+        # imported from a memory pack wins regardless: removing it would make
+        # the next pull re-add it.
+        best = max(bullets_to_merge, key=lambda b: (bool(b.origin), b.salience))
         if op.content:
             if op.content != best.content:
                 best.embedding = op.embedding

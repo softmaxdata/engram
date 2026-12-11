@@ -26,16 +26,20 @@ from engram.core.models import (
     ReExtractionRequest,
 )
 
+from engram.server.security import check_write, load_context, require_write
+
 router = APIRouter()
+
+# Upper bound on batches returned by one /sync call; clients resume from the
+# newest timestamp they received.
+SYNC_MAX_BATCHES = 1000
 
 
 @router.get("/{context_id}/lifecycle", response_model=LifecycleStatusResponse)
 async def get_lifecycle(context_id: str, request: Request) -> LifecycleStatusResponse:
     """Get lifecycle status including capacity and config."""
     storage = request.app.state.storage
-    ctx = await storage.get_context(uuid.UUID(context_id))
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    ctx = await load_context(request, context_id)
 
     capacity = await storage.get_capacity_status(
         context_id, ctx.lifecycle_config.max_active_bullets
@@ -53,6 +57,7 @@ async def archive_bullet(
 ) -> dict:
     """Manually archive a bullet."""
     storage = request.app.state.storage
+    await require_write(request, context_id)
     reason = req.reason if req else "manual"
     success = await storage.archive_bullet(context_id, bullet_id, reason)
     if not success:
@@ -67,6 +72,7 @@ async def archive_bullet(
 async def restore_bullet(context_id: str, bullet_id: str, request: Request) -> dict:
     """Restore an archived bullet to active state."""
     storage = request.app.state.storage
+    await require_write(request, context_id)
 
     # Serialize capacity and restore with other context mutations across workers.
     async with storage.transaction(context_id) as tx:
@@ -98,6 +104,7 @@ async def list_archived_bullets(
 ) -> list[Bullet]:
     """Browse archived bullets with pagination."""
     storage = request.app.state.storage
+    await load_context(request, context_id)
     return await storage.get_archived_bullets(context_id, offset=offset, limit=limit)
 
 
@@ -105,6 +112,7 @@ async def list_archived_bullets(
 async def purge_context(context_id: str, request: Request) -> dict:
     """Permanently delete ALL data for a context (GDPR erasure)."""
     storage = request.app.state.storage
+    await require_write(request, context_id)
 
     # Use lock if available
     lock_manager = getattr(request.app.state, "lock_manager", None)
@@ -159,19 +167,39 @@ async def subscribe_events(context_id: str, request: Request) -> StreamingRespon
 async def sync_context(
     context_id: str, request: Request, since: str | None = None,
 ) -> dict:
-    """Polling alternative to SSE — get delta batches since a timestamp."""
-    storage = request.app.state.storage
-    batches = await storage.list_delta_batches(context_id, limit=100)
+    """Polling alternative to SSE — get delta batches since a timestamp.
 
-    if since:
-        try:
-            since_dt = datetime.fromisoformat(since)
-            # Legacy clients send naive ISO timestamps; interpret those as UTC.
-            if since_dt.tzinfo is None:
-                since_dt = since_dt.replace(tzinfo=timezone.utc)
-            batches = [b for b in batches if b.timestamp > since_dt]
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid 'since' timestamp")
+    Without ``since`` the newest 100 batches are returned. With ``since``,
+    every newer batch is returned (up to SYNC_MAX_BATCHES, newest first);
+    previously only the newest 100 were examined, so a client that fell more
+    than 100 batches behind silently missed changes.
+    """
+    storage = request.app.state.storage
+    await load_context(request, context_id)
+
+    if not since:
+        batches = await storage.list_delta_batches(context_id, limit=100)
+        return {"delta_batches": [b.model_dump(mode="json") for b in batches]}
+
+    try:
+        since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid 'since' timestamp")
+    # Legacy clients send naive ISO timestamps; interpret those as UTC.
+    if since_dt.tzinfo is None:
+        since_dt = since_dt.replace(tzinfo=timezone.utc)
+
+    batches = []
+    offset, page = 0, 100
+    while len(batches) < SYNC_MAX_BATCHES:
+        chunk = await storage.list_delta_batches(context_id, limit=page, offset=offset)
+        newer = [b for b in chunk if b.timestamp > since_dt]
+        batches.extend(newer)
+        # Batches are newest-first: a page containing an older batch ends the scan.
+        if len(chunk) < page or len(newer) < len(chunk):
+            break
+        offset += page
+    batches = batches[:SYNC_MAX_BATCHES]
 
     return {
         "delta_batches": [b.model_dump(mode="json") for b in batches],
@@ -196,10 +224,10 @@ async def re_extract(
             detail="Re-extraction engine not available",
         )
 
-    storage = request.app.state.storage
-    ctx = await storage.get_context(uuid.UUID(context_id))
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    if req.dry_run:
+        await load_context(request, context_id)
+    else:
+        await require_write(request, context_id)
 
     result = await re_extraction_engine.re_extract(context_id, req)
     return result.model_dump(mode="json")
@@ -270,5 +298,9 @@ user_router = APIRouter()
 async def purge_user(user_id: str, request: Request) -> dict:
     """Permanently delete ALL contexts owned by a user (GDPR erasure)."""
     storage = request.app.state.storage
+    # Purging a user must not bypass maintainer protection on shared contexts
+    # they own: all-or-nothing, checked before anything is deleted.
+    for ctx in await storage.list_contexts(owner=user_id):
+        check_write(ctx, request)
     count = await storage.purge_user(user_id)
     return {"purged_contexts": count, "user_id": user_id}

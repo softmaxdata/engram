@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import json
 import uuid
+import zlib
 
 import pytest
 
-from engram.core.config import IngestionConfig
-from engram.core.ingestion import IngestionEngine
 from engram.core.materialization import MaterializationEngine
 from engram.core.models import (
     Bullet,
@@ -45,7 +44,7 @@ class StubLLM(LLMAdapter):
     async def embed(self, text):
         vec = [0.0] * 32
         for w in text.lower().split():
-            vec[hash(w) % 32] += 1.0
+            vec[zlib.crc32(w.encode()) % 32] += 1.0
         import math
         n = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / n for x in vec]

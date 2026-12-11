@@ -62,11 +62,15 @@ class LiteLLMAdapter(LLMAdapter):
         api_key: str | None = None,
         embedding_model: str = "text-embedding-3-small",
         embedding_api_key: str | None = None,
+        api_base: str | None = None,
+        embedding_api_base: str | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key
         self.embedding_model = embedding_model
         self.embedding_api_key = embedding_api_key
+        self.api_base = api_base
+        self.embedding_api_base = embedding_api_base
 
     async def complete(
         self,
@@ -92,6 +96,8 @@ class LiteLLMAdapter(LLMAdapter):
         }
         if self.api_key:
             kwargs["api_key"] = self.api_key
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
         if response_format == "json":
             kwargs["response_format"] = {"type": "json_object"}
 
@@ -111,6 +117,8 @@ class LiteLLMAdapter(LLMAdapter):
         }
         if self.embedding_api_key:
             kwargs["api_key"] = self.embedding_api_key
+        if self.embedding_api_base:
+            kwargs["api_base"] = self.embedding_api_base
 
         try:
             response = await litellm.aembedding(**kwargs)

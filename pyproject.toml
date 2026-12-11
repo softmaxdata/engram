@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "engram-contextdb"
-version = "0.5.0"
+version = "0.6.0"
 description = "A brain-inspired, portable context database for AI agents"
 readme = "README.md"
 license = "MIT"
@@ -48,11 +48,11 @@ dev = [
     "mypy>=1.13.0",
 ]
 mcp = [
-    "mcp>=1.0.0,<2.0.0",
+    "mcp>=1.8.0,<2.0.0",
 ]
 
 [project.scripts]
-engram = "engram.server.app:main"
+engram = "engram.cli:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

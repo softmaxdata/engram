@@ -11,18 +11,17 @@ Coverage:
 from __future__ import annotations
 
 import json
+import zlib
 
 import pytest
 
 from engram.core.config import IngestionConfig
-from engram.core.ingestion import CuratorEngine, IngestionEngine, ReflectorEngine
+from engram.core.ingestion import CuratorEngine, IngestionEngine
 from engram.core.models import (
     ContentType,
     Context,
     DeltaOpType,
     IntentAnchor,
-    Reflection,
-    ReflectionInsight,
 )
 from engram.llm.adapter import LLMAdapter
 from engram.storage.sqlite import SQLiteBackend
@@ -47,7 +46,7 @@ class SequencedLLM(LLMAdapter):
     async def embed(self, text):
         vec = [0.0] * 16
         for w in text.lower().split():
-            vec[hash(w) % 16] += 1.0
+            vec[zlib.crc32(w.encode()) % 16] += 1.0
         import math
         n = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / n for x in vec]
