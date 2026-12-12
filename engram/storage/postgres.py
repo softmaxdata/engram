@@ -32,6 +32,7 @@ from engram.core.models import (
     LifecycleState,
     MaterializationRecord,
     SchemaNode,
+    SharingConfig,
     SlotDefinition,
 )
 from engram.storage.base import StorageBackend
@@ -399,6 +400,7 @@ class PostgresBackend(StorageBackend):
         await self._migrate_v03(pool)
         await self._migrate_v04(pool)
         await self._migrate_v05(pool)
+        await self._migrate_v06(pool)
 
         safe_dsn = self.dsn.split("@")[-1] if "@" in self.dsn else self.dsn
         logger.info("PostgreSQL storage initialized at %s", safe_dsn)
@@ -493,6 +495,41 @@ class PostgresBackend(StorageBackend):
             )
             logger.info("Added reconsolidated_at column to materializations")
 
+    async def _migrate_v06(self, pool: asyncpg.Pool) -> None:
+        """v0.6: team sharing config on contexts, imported-bullet origin."""
+        await pool.execute(
+            "ALTER TABLE contexts ADD COLUMN IF NOT EXISTS sharing TEXT DEFAULT '{}'"
+        )
+        await pool.execute("ALTER TABLE bullets ADD COLUMN IF NOT EXISTS origin TEXT")
+        await pool.execute(
+            "ALTER TABLE contexts ADD COLUMN IF NOT EXISTS last_consolidation TIMESTAMPTZ"
+        )
+        await pool.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bullets_origin ON bullets(context_id, origin)"
+        )
+
+    async def mark_consolidated(self, context_id: str, when: datetime) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE contexts SET last_consolidation = $1 WHERE id = $2", when, context_id,
+        )
+
+    async def count_activities(self, context_id: str) -> int:
+        pool = await self._get_pool()
+        value = await pool.fetchval(
+            "SELECT COUNT(*) FROM activities WHERE context_id = $1", str(context_id),
+        )
+        return int(value or 0)
+
+    @staticmethod
+    def _row_to_sharing(row: asyncpg.Record) -> SharingConfig:
+        raw = row["sharing"] if "sharing" in row.keys() else None
+        try:
+            return SharingConfig(**json.loads(raw or "{}"))
+        except (ValueError, TypeError):
+            logger.warning("Ignoring malformed sharing config for context %s", row["id"])
+            return SharingConfig()
+
     async def close(self) -> None:
         async with self._pool_lock:
             if self._pool is not None:
@@ -509,11 +546,11 @@ class PostgresBackend(StorageBackend):
         lifecycle_json = context.lifecycle_config.model_dump_json()
         await pool.execute(
             "INSERT INTO contexts (id, name, description, owner, version, "
-            "created_at, updated_at, lifecycle_config, core_memory) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "created_at, updated_at, lifecycle_config, core_memory, sharing) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             str(context.id), context.name, context.description, context.owner,
             context.version, context.created_at, now, lifecycle_json,
-            context.core_memory,
+            context.core_memory, context.sharing.model_dump_json(),
         )
         intent = context.intent
         intent.context_id = context.id
@@ -548,6 +585,10 @@ class PostgresBackend(StorageBackend):
             updated_at=row["updated_at"],
             lifecycle_config=lifecycle_config,
             core_memory=core_memory or "",
+            sharing=self._row_to_sharing(row),
+            last_consolidation=(
+                row["last_consolidation"] if "last_consolidation" in row.keys() else None
+            ),
         )
 
     async def list_contexts(
@@ -586,6 +627,10 @@ class PostgresBackend(StorageBackend):
                     updated_at=row["updated_at"],
                     lifecycle_config=lifecycle_config,
                     core_memory=core_memory or "",
+                    sharing=self._row_to_sharing(row),
+                    last_consolidation=(
+                        row["last_consolidation"] if "last_consolidation" in row.keys() else None
+                    ),
                 ))
         return contexts
 
@@ -595,9 +640,10 @@ class PostgresBackend(StorageBackend):
         lifecycle_json = context.lifecycle_config.model_dump_json()
         await pool.execute(
             "UPDATE contexts SET name=$1, description=$2, owner=$3, version=$4, "
-            "updated_at=$5, lifecycle_config=$6, core_memory=$7 WHERE id=$8",
+            "updated_at=$5, lifecycle_config=$6, core_memory=$7, sharing=$8 WHERE id=$9",
             context.name, context.description, context.owner, context.version,
-            now, lifecycle_json, context.core_memory, str(context.id),
+            now, lifecycle_json, context.core_memory, context.sharing.model_dump_json(),
+            str(context.id),
         )
         context.updated_at = now
         return context
@@ -653,9 +699,9 @@ class PostgresBackend(StorageBackend):
             "embedding, hit_count, miss_count, recall_count, last_recalled_at, salience, "
             "confidence, created_at, updated_at, source_session, source_agent, "
             "parent_concept_id, schema_id, is_active, is_archived, archived_at, "
-            "lifecycle_state, archive_reason) "
+            "lifecycle_state, archive_reason, origin) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, "
-            "$13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+            "$13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
             bullet.id, context_id, bullet.section, bullet.content,
             bullet.bullet_type.value if hasattr(bullet.bullet_type, 'value') else bullet.bullet_type,
             bullet.source_type.value if hasattr(bullet.source_type, 'value') else bullet.source_type,
@@ -668,7 +714,7 @@ class PostgresBackend(StorageBackend):
             bullet.parent_concept_id, bullet.schema_id,
             bullet.is_active, bullet.is_archived,
             bullet.archived_at,
-            bullet.lifecycle_state.value, bullet.archive_reason,
+            bullet.lifecycle_state.value, bullet.archive_reason, bullet.origin,
         )
         return bullet
 
@@ -882,6 +928,14 @@ class PostgresBackend(StorageBackend):
             context_id, limit, offset,
         )
         return [self._row_to_delta_batch(row) for row in rows]
+
+    async def delta_batch_trigger_exists(self, context_id: str, trigger: str) -> bool:
+        pool = await self._get_pool()
+        row = await pool.fetchrow(
+            "SELECT 1 FROM delta_batches WHERE context_id = $1 AND trigger = $2 LIMIT 1",
+            context_id, trigger,
+        )
+        return row is not None
 
     # ── Materialization Tracking (v0.2) ────────────────────────────────
 
@@ -1365,6 +1419,7 @@ class PostgresBackend(StorageBackend):
             archived_at=row["archived_at"],
             lifecycle_state=LifecycleState(lifecycle_state_raw or "active"),
             archive_reason=archive_reason,
+            origin=row["origin"] if "origin" in keys else None,
         )
 
     @staticmethod

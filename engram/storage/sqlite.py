@@ -27,6 +27,7 @@ from engram.core.models import (
     LifecycleState,
     MaterializationRecord,
     SchemaNode,
+    SharingConfig,
     SlotDefinition,
 )
 from engram.core.similarity import cosine_similarity as _cosine_similarity
@@ -324,6 +325,9 @@ class SQLiteBackend(StorageBackend):
         # v0.5 schema migration: Mem-α core memory + DC worked-example activity embeddings
         await self._migrate_v05(db)
 
+        # v0.6 schema migration: team sharing config + imported-bullet origin
+        await self._migrate_v06(db)
+
         await db.commit()
         logger.info("SQLite storage initialized at %s", self.db_path)
 
@@ -428,6 +432,23 @@ class SQLiteBackend(StorageBackend):
             )
             logger.info("Added reconsolidated_at column to materializations")
 
+    async def _migrate_v06(self, db: aiosqlite.Connection) -> None:
+        """Add v0.6 columns: sharing on contexts, origin on bullets."""
+        cursor = await db.execute("PRAGMA table_info(contexts)")
+        ctx_cols = {row[1] for row in await cursor.fetchall()}
+        if "sharing" not in ctx_cols:
+            await db.execute("ALTER TABLE contexts ADD COLUMN sharing TEXT DEFAULT '{}'")
+            logger.info("Added sharing column to contexts")
+        if "last_consolidation" not in ctx_cols:
+            await db.execute("ALTER TABLE contexts ADD COLUMN last_consolidation TEXT")
+        cursor = await db.execute("PRAGMA table_info(bullets)")
+        if "origin" not in {row[1] for row in await cursor.fetchall()}:
+            await db.execute("ALTER TABLE bullets ADD COLUMN origin TEXT")
+            logger.info("Added origin column to bullets")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bullets_origin ON bullets(context_id, origin)"
+        )
+
     async def close(self) -> None:
         if self._db is not None:
             try:
@@ -443,11 +464,11 @@ class SQLiteBackend(StorageBackend):
         lifecycle_json = context.lifecycle_config.model_dump_json()
         await db.execute(
             "INSERT INTO contexts (id, name, description, owner, version, created_at, updated_at, "
-            "lifecycle_config, core_memory) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lifecycle_config, core_memory, sharing) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (str(context.id), context.name, context.description, context.owner,
              context.version, context.created_at.isoformat(), now, lifecycle_json,
-             context.core_memory),
+             context.core_memory, context.sharing.model_dump_json()),
         )
         intent = context.intent
         intent.context_id = context.id
@@ -481,7 +502,39 @@ class SQLiteBackend(StorageBackend):
             updated_at=datetime.fromisoformat(row["updated_at"]),
             lifecycle_config=lifecycle_config,
             core_memory=core_memory or "",
+            sharing=self._row_to_sharing(row),
+            last_consolidation=self._row_to_last_consolidation(row),
         )
+
+    @staticmethod
+    def _row_to_last_consolidation(row: aiosqlite.Row) -> datetime | None:
+        raw = row["last_consolidation"] if "last_consolidation" in row.keys() else None
+        return datetime.fromisoformat(raw) if raw else None
+
+    async def mark_consolidated(self, context_id: str, when: datetime) -> None:
+        db = await self._get_db()
+        await db.execute(
+            "UPDATE contexts SET last_consolidation = ? WHERE id = ?",
+            (when.isoformat(), context_id),
+        )
+        await db.commit()
+
+    async def count_activities(self, context_id: str) -> int:
+        db = await self._get_db()
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM activities WHERE context_id = ?", (str(context_id),)
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _row_to_sharing(row: aiosqlite.Row) -> SharingConfig:
+        raw = row["sharing"] if "sharing" in row.keys() else None
+        try:
+            return SharingConfig(**json.loads(raw or "{}"))
+        except (ValueError, TypeError):
+            logger.warning("Ignoring malformed sharing config for context %s", row["id"])
+            return SharingConfig()
 
     async def list_contexts(
         self, owner: str | None = None, status: str | None = None
@@ -517,6 +570,8 @@ class SQLiteBackend(StorageBackend):
                     updated_at=datetime.fromisoformat(row["updated_at"]),
                     lifecycle_config=lifecycle_config,
                     core_memory=core_memory or "",
+                    sharing=self._row_to_sharing(row),
+                    last_consolidation=self._row_to_last_consolidation(row),
                 ))
         return contexts
 
@@ -526,9 +581,10 @@ class SQLiteBackend(StorageBackend):
         lifecycle_json = context.lifecycle_config.model_dump_json()
         await db.execute(
             "UPDATE contexts SET name=?, description=?, owner=?, version=?, "
-            "updated_at=?, lifecycle_config=?, core_memory=? WHERE id=?",
+            "updated_at=?, lifecycle_config=?, core_memory=?, sharing=? WHERE id=?",
             (context.name, context.description, context.owner, context.version,
-             now, lifecycle_json, context.core_memory, str(context.id)),
+             now, lifecycle_json, context.core_memory, context.sharing.model_dump_json(),
+             str(context.id)),
         )
         await db.commit()
         context.updated_at = datetime.fromisoformat(now)
@@ -586,8 +642,8 @@ class SQLiteBackend(StorageBackend):
             "embedding, hit_count, miss_count, recall_count, last_recalled_at, salience, "
             "confidence, created_at, updated_at, source_session, source_agent, "
             "parent_concept_id, schema_id, is_active, is_archived, archived_at, "
-            "lifecycle_state, archive_reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lifecycle_state, archive_reason, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (bullet.id, context_id, bullet.section, bullet.content,
              bullet.bullet_type.value if hasattr(bullet.bullet_type, 'value') else bullet.bullet_type,
              bullet.source_type.value if hasattr(bullet.source_type, 'value') else bullet.source_type,
@@ -600,7 +656,7 @@ class SQLiteBackend(StorageBackend):
              bullet.parent_concept_id, bullet.schema_id,
              1 if bullet.is_active else 0, 1 if bullet.is_archived else 0,
              bullet.archived_at.isoformat() if bullet.archived_at else None,
-             bullet.lifecycle_state.value, bullet.archive_reason),
+             bullet.lifecycle_state.value, bullet.archive_reason, bullet.origin),
         )
         await db.commit()
         return bullet
@@ -801,6 +857,14 @@ class SQLiteBackend(StorageBackend):
         )
         rows = await cursor.fetchall()
         return [self._row_to_delta_batch(row) for row in rows]
+
+    async def delta_batch_trigger_exists(self, context_id: str, trigger: str) -> bool:
+        db = await self._get_db()
+        cursor = await db.execute(
+            "SELECT 1 FROM delta_batches WHERE context_id = ? AND trigger = ? LIMIT 1",
+            (context_id, trigger),
+        )
+        return await cursor.fetchone() is not None
 
     # ── Materialization Tracking (v0.2) ────────────────────────────────
 
@@ -1195,7 +1259,12 @@ class SQLiteBackend(StorageBackend):
         params: list[Any] = [context_id]
         if since is not None:
             query += " AND timestamp >= ?"
-            params.append(since.isoformat())
+            # Stored timestamps are UTC ISO strings; compare like with like.
+            since_utc = (
+                since.replace(tzinfo=timezone.utc) if since.tzinfo is None
+                else since.astimezone(timezone.utc)
+            )
+            params.append(since_utc.isoformat())
         if content_type is not None:
             query += " AND content_type = ?"
             params.append(content_type)
@@ -1285,6 +1354,7 @@ class SQLiteBackend(StorageBackend):
             archived_at=datetime.fromisoformat(row["archived_at"]) if row["archived_at"] else None,
             lifecycle_state=LifecycleState(lifecycle_state_raw or "active"),
             archive_reason=archive_reason,
+            origin=row["origin"] if "origin" in keys else None,
         )
 
     @staticmethod

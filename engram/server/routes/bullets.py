@@ -11,6 +11,7 @@ from engram.core.models import (
     AddBulletResponse,
     BulletType,
 )
+from engram.server.security import require_write
 
 router = APIRouter()
 
@@ -52,10 +53,7 @@ async def add_bullet(
     context_id: uuid.UUID, req: AddBulletRequest, request: Request
 ) -> AddBulletResponse:
     """Directly add a bullet (bypass Reflector pipeline)."""
-    storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     ingestion = request.app.state.ingestion
     bullet, batch = await ingestion.add_bullet_directly(

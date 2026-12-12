@@ -6,22 +6,60 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 
-from engram.core.exceptions import ContextNotFoundError
+from engram.core.delta import DeltaEngine
 from engram.core.models import (
     CommitRequest,
     CommitResponse,
     ConsolidateRequest,
-    ConsolidationReport,
     Context,
     ContextHealthResponse,
     ContextListItem,
     CreateContextRequest,
     CreateContextResponse,
+    DeltaBatch,
+    DeltaOperation,
+    DeltaOpType,
+    DeltaSource,
     IntentAnchor,
     InvalidateRequest,
+    SharingConfig,
+    UpdateContextRequest,
 )
+from engram.server.security import check_write, get_actor, load_context, require_write
 
 router = APIRouter()
+
+
+async def _validated_links(
+    request: Request, links: list[str], self_id: str | None,
+    already_linked: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Normalize linked context ids; every new link must name another existing context.
+
+    A link that is already stored but whose target has since been purged is
+    dropped rather than rejected, so one dead link cannot block every later
+    link update (clients send the whole list back).
+    """
+    storage = request.app.state.storage
+    normalized: list[str] = []
+    for raw in links:
+        try:
+            linked_id = str(uuid.UUID(str(raw)))
+        except ValueError as exc:
+            raise HTTPException(422, f"Linked context id {raw!r} is not a UUID") from exc
+        if linked_id == self_id:
+            raise HTTPException(422, "A context cannot link to itself")
+        if await storage.get_context(uuid.UUID(linked_id)) is None:
+            if linked_id in already_linked:
+                continue
+            raise HTTPException(422, f"Linked context {linked_id} does not exist")
+        if linked_id not in normalized:
+            normalized.append(linked_id)
+    return normalized
+
+
+def _clean_names(names: list[str]) -> list[str]:
+    return list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
 
 
 @router.post("", response_model=CreateContextResponse, status_code=201)
@@ -38,6 +76,10 @@ async def create_context(req: CreateContextRequest, request: Request) -> CreateC
         description=req.description,
         owner=req.owner,
         intent=intent,
+        sharing=SharingConfig(
+            linked_context_ids=await _validated_links(request, req.linked_context_ids, None),
+            maintainers=_clean_names(req.maintainers),
+        ),
     )
     created = await storage.create_context(context)
     return CreateContextResponse(
@@ -47,6 +89,7 @@ async def create_context(req: CreateContextRequest, request: Request) -> CreateC
         owner=created.owner,
         intent=created.intent,
         created_at=created.created_at,
+        sharing=created.sharing,
     )
 
 
@@ -56,8 +99,10 @@ async def list_contexts(
     owner: str | None = None,
     status: str | None = None,
 ) -> list[ContextListItem]:
-    """List all contexts, optionally filtered by owner or status."""
+    """List all contexts, optionally filtered by owner or intent status."""
     storage = request.app.state.storage
+    if status == "all":
+        status = None
     contexts = await storage.list_contexts(owner=owner, status=status)
     items: list[ContextListItem] = []
     for ctx in contexts:
@@ -76,6 +121,7 @@ async def list_contexts(
                 schema_count=schema_count,
                 created_at=ctx.created_at,
                 updated_at=ctx.updated_at,
+                sharing=ctx.sharing,
             )
         )
     return items
@@ -84,11 +130,71 @@ async def list_contexts(
 @router.get("/{context_id}")
 async def get_context(context_id: uuid.UUID, request: Request) -> Context:
     """Get context metadata by ID."""
+    return await load_context(request, context_id)
+
+
+@router.patch("/{context_id}")
+async def update_context(
+    context_id: uuid.UUID, req: UpdateContextRequest, request: Request,
+) -> Context:
+    """Update name, description, linked team contexts, or maintainers.
+
+    Only a maintainer may change a maintained context (including its
+    maintainer list). Linking to another context needs no permission on it:
+    links are read-only.
+    """
     storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
-    return ctx
+    lock_manager = getattr(request.app.state, "lock_manager", None)
+
+    # Validate links up front: the transaction handle must be the only storage
+    # handle this task uses while the transaction is open.
+    stored = await load_context(request, context_id)
+    links = (
+        await _validated_links(
+            request, req.linked_context_ids, str(context_id),
+            frozenset(stored.sharing.linked_context_ids),
+        )
+        if req.linked_context_ids is not None else None
+    )
+
+    async def apply() -> Context:
+        async with storage.transaction(str(context_id)) as tx:
+            ctx = await tx.get_context(context_id)
+            if ctx is None:
+                raise HTTPException(404, f"Context {context_id} not found")
+            check_write(ctx, request)
+            if req.name is not None:
+                if not req.name.strip():
+                    raise HTTPException(422, "Context name cannot be empty")
+                ctx.name = req.name.strip()
+            if req.description is not None:
+                ctx.description = req.description
+            if links is not None:
+                ctx.sharing.linked_context_ids = links
+            if req.maintainers is not None:
+                maintainers = _clean_names(req.maintainers)
+                actor = get_actor(request)
+                if maintainers and actor not in maintainers:
+                    raise HTTPException(
+                        422,
+                        "Include yourself (your X-Engram-Actor) in maintainers, "
+                        "or you will lock yourself out of this context",
+                    )
+                ctx.sharing.maintainers = maintainers
+            return await tx.update_context(ctx)
+
+    if lock_manager is not None:
+        async with lock_manager.acquire(str(context_id)):
+            updated = await apply()
+    else:
+        updated = await apply()
+    event_bus = getattr(request.app.state, "event_bus", None)
+    if event_bus is not None:
+        event_bus.emit(
+            str(context_id), event_type="context_updated", agent_id=get_actor(request),
+            data={"sharing": updated.sharing.model_dump()},
+        )
+    return updated
 
 
 @router.post("/{context_id}/commit", response_model=CommitResponse)
@@ -96,13 +202,10 @@ async def commit_content(
     context_id: uuid.UUID, req: CommitRequest, request: Request
 ) -> CommitResponse:
     """Ingest raw content — triggers Reflector → Curator → Delta pipeline."""
-    storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     ingestion = request.app.state.ingestion
-    batch = await ingestion.commit(
+    commit_kwargs = dict(
         context_id=context_id,
         agent_id=req.agent_id,
         content=req.content,
@@ -112,10 +215,12 @@ async def commit_content(
         materialization_id=req.materialization_id,
         source_model=req.source_model,
     )
-
-    # Get the most recent activity for the activity_id
-    activities = await storage.list_activities(context_id, limit=1)
-    activity_id = activities[0].id if activities else uuid.uuid4()
+    if hasattr(ingestion, "commit_with_activity"):
+        batch, activity_id = await ingestion.commit_with_activity(**commit_kwargs)
+    else:  # third-party ingestion engines implementing the original API
+        batch = await ingestion.commit(**commit_kwargs)
+        activities = await request.app.state.storage.list_activities(context_id, limit=1)
+        activity_id = activities[0].id if activities else uuid.uuid4()
 
     return CommitResponse(
         delta_batch_id=batch.id,
@@ -136,9 +241,7 @@ async def get_activity(
 ) -> list[dict]:
     """Get the activity ledger for a context."""
     storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await load_context(request, context_id)
     activities = await storage.list_activities(context_id, limit=limit, offset=offset)
     return [a.model_dump(mode="json") for a in activities]
 
@@ -147,11 +250,13 @@ async def get_activity(
 async def invalidate_concepts(
     context_id: uuid.UUID, req: InvalidateRequest, request: Request
 ) -> dict:
-    """Mark concepts or bullets as invalid (soft delete)."""
+    """Mark concepts or bullets as invalid (soft delete).
+
+    Bullet invalidation is a REMOVE_BULLET delta batch, so it is audited,
+    serialized with other writers, and can be rolled back.
+    """
     storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     result: dict = {"invalidated_concepts": [], "invalidated_bullets": []}
 
@@ -163,14 +268,39 @@ async def invalidate_concepts(
         )
         result["invalidated_concepts"] = [str(uid) for uid in invalidated]
 
-    # Bullet invalidation
     if req.bullet_ids:
-        for bullet_id in req.bullet_ids:
+        ctx_id = str(context_id)
+        targets = []
+        for bullet_id in dict.fromkeys(req.bullet_ids):
             bullet = await storage.get_bullet(bullet_id)
-            if bullet and bullet.context_id == str(context_id):
-                bullet.is_active = False
-                await storage.update_bullet(bullet)
-                result["invalidated_bullets"].append(bullet_id)
+            if bullet and bullet.context_id == ctx_id and bullet.is_active:
+                targets.append(bullet_id)
+        if targets:
+            batch = DeltaBatch(
+                context_id=ctx_id,
+                trigger="invalidate",
+                operations=[
+                    DeltaOperation(
+                        op_type=DeltaOpType.REMOVE_BULLET,
+                        target_id=bullet_id,
+                        reasoning=f"Invalidated: {req.reason}",
+                        source=DeltaSource.USER,
+                        agent_id=get_actor(request),
+                    )
+                    for bullet_id in targets
+                ],
+            )
+            lock_manager = getattr(request.app.state, "lock_manager", None)
+            if lock_manager is not None:
+                async with lock_manager.acquire(ctx_id):
+                    applied = await DeltaEngine(storage).apply_batch(batch)
+            else:
+                applied = await DeltaEngine(storage).apply_batch(batch)
+            result["invalidated_bullets"] = [
+                op.target_id for op in applied.operations
+                if not (op.rollback_state or {}).get("noop")
+            ]
+            result["delta_batch_id"] = applied.id
 
     return result
 
@@ -180,10 +310,7 @@ async def consolidate(
     context_id: uuid.UUID, req: ConsolidateRequest, request: Request
 ) -> dict:
     """Run the consolidation engine (sleep cycle) on this context."""
-    storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     consolidation = request.app.state.consolidation
     report = await consolidation.consolidate(
@@ -199,9 +326,7 @@ async def get_health(
 ) -> ContextHealthResponse:
     """Get health metrics for a context — bullet stats, staleness, etc."""
     storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    ctx = await load_context(request, context_id)
 
     ctx_id_str = str(context_id)
     all_bullets = await storage.list_bullets(ctx_id_str, include_archived=True)
@@ -210,7 +335,7 @@ async def get_health(
     stale = [b for b in active_bullets if b.salience < 0.1]
     schemas = await storage.list_schemas(ctx_id_str)
     edges = await storage.get_edges(context_id)
-    activities = await storage.list_activities(context_id, limit=1000)
+    total_activities = await storage.count_activities(ctx_id_str)
 
     avg_salience = (
         sum(b.salience for b in active_bullets) / len(active_bullets)
@@ -245,7 +370,8 @@ async def get_health(
         stale_bullet_count=len(stale),
         schema_count=len(schemas),
         total_edges=len(edges),
-        total_activities=len(activities),
+        total_activities=total_activities,
+        last_consolidation=ctx.last_consolidation,
         top_sections=top_sections,
         capacity=capacity,
     )

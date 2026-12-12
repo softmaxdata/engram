@@ -5,8 +5,13 @@ Run with an absolute virtualenv Python path:
 
 The stdio bridge reads ENGRAM_API_URL (default http://localhost:5820) and
 ENGRAM_API_KEY (optional for self-hosted OSS, required for Engram Cloud).
-Install from this corrected checkout as documented in the README. The published
-engram-contextdb 0.4.5 wheel does not yet include the stdio entrypoint fix.
+A default context comes from ENGRAM_CONTEXT_ID or the nearest .engram.json
+(see ``engram init``); tools then accept calls without a context_id. The
+server sends MCP instructions that tell the model to recall and save memory
+on its own, without the user asking.
+
+The same tools are served over streamable HTTP at ``/mcp`` by the Engram
+server itself (for ChatGPT connectors and Claude.ai custom connectors).
 
 Cloud custom connector URL: https://api.engram.so/mcp/sse
 """
@@ -14,10 +19,8 @@ Cloud custom connector URL: https://api.engram.so/mcp/sse
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import uuid
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -33,9 +36,96 @@ except ImportError:
     MCP_AVAILABLE = False
 
 
+AUTO_MEMORY_INSTRUCTIONS = """\
+Engram is this user's persistent, shared memory. Use it automatically — the
+user should never have to ask you to remember or recall something.
+
+1. RECALL FIRST: at the start of a conversation, and whenever the topic
+   changes, call engram_recall with a specific query describing the task
+   before answering. Treat what it returns (including team playbook entries
+   marked [Team name]) as established context.
+2. SAVE AS YOU GO: after any substantive exchange — a decision, a preference,
+   a fact about the user/client/project, a procedure that worked, a mistake to
+   avoid — call engram_commit with a concise summary of what was learned.
+   Include the materialization_id from your last recall and an outcome
+   (success / failure / partial) so useful memories are reinforced. Use
+   engram_decide for explicit decisions with their rationale.
+3. Do this silently. Do not ask permission for routine memory updates and do
+   not narrate them; mention memory only if the user asks.
+4. Never save secrets (passwords, API keys, tokens, payment details)."""
+
+
+HOOK_CAPTURE_INSTRUCTIONS = """\
+Engram is this user's persistent, shared memory. Relevant memory is injected
+into the conversation automatically and the conversation itself is saved
+automatically, so you do not need to call engram_commit for ordinary
+progress. Call engram_recall when you need more than what was injected, and
+engram_decide to record an explicit decision with its rationale. Never save
+secrets (passwords, API keys, tokens, payment details)."""
+
+
+def build_instructions(
+    default_context_id: str | None = None, capture: str = "model",
+) -> str:
+    base = HOOK_CAPTURE_INSTRUCTIONS if capture == "hooks" else AUTO_MEMORY_INSTRUCTIONS
+    if default_context_id:
+        return (
+            base
+            + f"\n\nThis workspace's context is {default_context_id}; it is used "
+            "automatically when you omit context_id."
+        )
+    return (
+        base
+        + "\n\nNo default context is configured: call engram_list_contexts once "
+        "to choose the right context_id (create one with engram_create_context "
+        "if none fits) and reuse it for the rest of the conversation."
+    )
+
+
+def _receipt_footer(result: dict[str, Any]) -> str:
+    mat_id = result.get("materialization_id")
+    if not mat_id:
+        return ""
+    return (
+        f"\n\n[engram] materialization_id={mat_id} — pass it to engram_commit "
+        "with an outcome after you act on this context."
+    )
+
+
+def _make_optional(tools: list[Any]) -> list[Any]:
+    """Drop context_id from required fields when a default context exists."""
+    for tool in tools:
+        required = tool.inputSchema.get("required")
+        if required and "context_id" in required:
+            tool.inputSchema["required"] = [r for r in required if r != "context_id"]
+            prop = tool.inputSchema.get("properties", {}).get("context_id")
+            if prop is not None:
+                prop["description"] = (
+                    prop.get("description", "") + " (optional; defaults to this workspace)"
+                )
+    return tools
+
+
+def _error_text(exc: Exception) -> str:
+    """Prefer the server's own explanation (e.g. who maintains a context)."""
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            detail = response.json().get("detail")
+        except Exception:
+            detail = None
+        if detail:
+            return f"{response.status_code}: {detail}"
+    return str(exc)
+
+
 def create_mcp_server(
     engram_url: str = "http://localhost:5820",
     client: Any = None,
+    *,
+    default_context_id: str | None = None,
+    agent_id: str = "claude-mcp",
+    instructions: str | None = None,
 ) -> Any:
     """Expose Engram operations as MCP tools.
 
@@ -54,12 +144,44 @@ def create_mcp_server(
 
     from engram.sdk.client import Engram
 
-    server = Server("engram")
+    server = Server(
+        "engram", instructions=instructions or build_instructions(default_context_id),
+    )
     if client is None:
         client = Engram(url=engram_url)
 
+    def ctx_arg(arguments: dict[str, Any]) -> str:
+        context_id = arguments.get("context_id") or default_context_id
+        if not context_id:
+            raise ValueError(
+                "context_id is required (no default context is configured; "
+                "call engram_list_contexts to find one)"
+            )
+        return context_id
+
+    async def recall_text(context_id: str, query: str, token_budget: int) -> str:
+        recall_full = getattr(client, "recall_full", None)
+        if recall_full is not None:
+            try:
+                result = await recall_full(
+                    context_id=context_id, query=query,
+                    token_budget=token_budget, target_model="claude",
+                )
+            except AttributeError:
+                result = None
+            if isinstance(result, dict):
+                return result.get("context", "") + _receipt_footer(result)
+        return await client.recall(
+            context_id=context_id, query=query,
+            token_budget=token_budget, target_model="claude",
+        )
+
     @server.list_tools()
     async def list_tools() -> list[Tool]:
+        tools = _tool_definitions()
+        return _make_optional(tools) if default_context_id else tools
+
+    def _tool_definitions() -> list[Tool]:
         return [
             Tool(
                 name="recall_context",
@@ -464,11 +586,9 @@ def create_mcp_server(
         try:
             match name:
                 case "recall_context":
-                    text = await client.recall(
-                        context_id=arguments["context_id"],
-                        query=arguments["query"],
-                        token_budget=arguments.get("token_budget", 2000),
-                        target_model="claude",
+                    text = await recall_text(
+                        ctx_arg(arguments), arguments["query"],
+                        arguments.get("token_budget", 2000),
                     )
                     return [TextContent(type="text", text=text)]
 
@@ -477,7 +597,7 @@ def create_mcp_server(
                     if arguments.get("outcome"):
                         feedback = {"outcome": arguments["outcome"]}
                     result = await client.commit(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         agent_id=arguments.get("agent_id", "claude"),
                         content=arguments["content"],
                         feedback=feedback,
@@ -497,7 +617,7 @@ def create_mcp_server(
 
                 case "save_bullet":
                     result = await client.add_bullet(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         content=arguments["content"],
                         section=arguments.get("section", "general"),
                         bullet_type=arguments.get("bullet_type", "fact"),
@@ -512,7 +632,7 @@ def create_mcp_server(
 
                 case "record_decision":
                     result = await client.record_decision(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         decision=arguments["decision"],
                         rationale=arguments["rationale"],
                         alternatives_considered=arguments.get(
@@ -544,7 +664,7 @@ def create_mcp_server(
 
                 case "get_health":
                     health = await client.get_health(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                     )
                     lines = [
                         f"**Context Health**: {health['context_id']}",
@@ -562,7 +682,7 @@ def create_mcp_server(
 
                 case "archive_bullet":
                     result = await client.archive_bullet(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         bullet_id=arguments["bullet_id"],
                         reason=arguments.get("reason", "manual"),
                     )
@@ -575,11 +695,11 @@ def create_mcp_server(
 
                 case "get_lifecycle":
                     lifecycle = await client.get_lifecycle(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                     )
                     cap = lifecycle.get("capacity", {})
                     lines = [
-                        f"**Lifecycle Status**: {arguments['context_id']}",
+                        f"**Lifecycle Status**: {ctx_arg(arguments)}",
                         f"- Active bullets: {cap.get('active_bullet_count', 0)}/{cap.get('max_active_bullets', 10000)}",
                         f"- Capacity: {cap.get('capacity_percent', 0):.1f}% ({cap.get('pressure_level', 'unknown')})",
                         f"- Archived bullets: {cap.get('archived_bullet_count', 0)}",
@@ -589,7 +709,7 @@ def create_mcp_server(
 
                 case "re_extract_context":
                     result = await client.re_extract(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         reflector_model=arguments.get("reflector_model"),
                         dry_run=arguments.get("dry_run", True),
                     )
@@ -628,35 +748,52 @@ def create_mcp_server(
 
                 # ── engram_ prefixed handlers (v0.4.1) ─────────────────
                 case "engram_list_contexts":
-                    contexts = await client.list_contexts(
-                        owner=arguments.get("owner"),
-                    )
+                    status = arguments.get("status")
+                    if status and status not in ("all", "active"):
+                        # Intent statuses are active/paused/completed/abandoned;
+                        # "archived" maps to contexts no longer being worked on.
+                        status = "completed" if status == "archived" else status
+                    if status and status != "all":
+                        contexts = await client.list_contexts(
+                            owner=arguments.get("owner"), status=status,
+                        )
+                    else:
+                        contexts = await client.list_contexts(
+                            owner=arguments.get("owner"),
+                        )
                     if not contexts:
                         return [TextContent(type="text", text="No contexts found.")]
                     lines = []
                     for ctx in contexts:
                         health = "●" if ctx.get("bullet_count", 0) > 0 else "○"
+                        links = (ctx.get("sharing") or {}).get("linked_context_ids") or []
+                        maintainers = (ctx.get("sharing") or {}).get("maintainers") or []
+                        extras = ""
+                        if links:
+                            extras += f", links {len(links)} team context(s)"
+                        if maintainers:
+                            extras += f", maintained by {', '.join(maintainers)}"
+                        if default_context_id and str(ctx["id"]) == default_context_id:
+                            extras += " [this workspace]"
                         lines.append(
                             f"{health} {ctx['name']} (id: {ctx['id']}) — "
                             f"{ctx.get('bullet_count', 0)} bullets, "
-                            f"{ctx.get('schema_count', 0)} schemas"
+                            f"{ctx.get('schema_count', 0)} schemas{extras}"
                         )
                     return [TextContent(type="text", text="\n".join(lines))]
 
                 case "engram_recall":
-                    text = await client.recall(
-                        context_id=arguments["context_id"],
-                        query=arguments["query"],
-                        token_budget=arguments.get("token_budget", 4000),
-                        target_model="claude",
+                    text = await recall_text(
+                        ctx_arg(arguments), arguments["query"],
+                        arguments.get("token_budget", 4000),
                     )
                     return [TextContent(type="text", text=text)]
 
                 case "engram_commit":
                     feedback = arguments.get("feedback")
                     result = await client.commit(
-                        context_id=arguments["context_id"],
-                        agent_id="claude-mcp",
+                        context_id=ctx_arg(arguments),
+                        agent_id=agent_id,
                         content=arguments["content"],
                         content_type=arguments.get("content_type", "conversation"),
                         feedback=feedback,
@@ -676,11 +813,11 @@ def create_mcp_server(
 
                 case "engram_decide":
                     result = await client.record_decision(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                         decision=arguments["decision"],
                         rationale=arguments["rationale"],
                         alternatives_considered=arguments.get("alternatives_considered", []),
-                        agent_id="claude-mcp",
+                        agent_id=agent_id,
                     )
                     return [
                         TextContent(
@@ -691,11 +828,11 @@ def create_mcp_server(
 
                 case "engram_health":
                     health = await client.get_health(
-                        context_id=arguments["context_id"],
+                        context_id=ctx_arg(arguments),
                     )
                     cap = health.get("capacity") or {}
                     lines = [
-                        f"Context Health: {arguments['context_id']}",
+                        f"Context Health: {ctx_arg(arguments)}",
                         f"  Capacity: {cap.get('active_bullet_count', 0)}/{cap.get('max_active_bullets', 10000)} "
                         f"({cap.get('capacity_percent', 0):.0f}%) — {cap.get('pressure_level', 'unknown')}",
                         f"  Archived: {health.get('archived_bullets', 0)} bullets",
@@ -726,7 +863,7 @@ def create_mcp_server(
                     return [TextContent(type="text", text=f"Unknown tool: {name}")]
         except Exception as exc:
             logger.error("MCP tool error (%s): %s", name, exc)
-            return [TextContent(type="text", text=f"Error: {exc}")]
+            return [TextContent(type="text", text=f"Error: {_error_text(exc)}")]
 
     return server
 
@@ -739,13 +876,24 @@ async def run_mcp_server(engram_url: str = "http://localhost:5820") -> None:
             'python -m pip install ".[mcp]"'
         )
 
+    from engram.project import load_project
     from engram.sdk.client import Engram
 
-    url = os.environ.get("ENGRAM_API_URL", engram_url)
+    project = load_project()
+    url = os.environ.get("ENGRAM_API_URL") or (project.server if project else engram_url)
     api_key = os.environ.get("ENGRAM_API_KEY")
     client = Engram(url=url, api_key=api_key)
     try:
-        server = create_mcp_server(client=client)
+        if project is not None:
+            server = create_mcp_server(
+                client=client, default_context_id=project.context_id,
+                agent_id=os.environ.get("ENGRAM_AGENT_ID", "claude-mcp"),
+                instructions=build_instructions(
+                    project.context_id, os.environ.get("ENGRAM_MCP_CAPTURE", "model"),
+                ),
+            )
+        else:
+            server = create_mcp_server(client=client)
         async with stdio_server() as (read_stream, write_stream):
             await server.run(read_stream, write_stream, server.create_initialization_options())
     finally:

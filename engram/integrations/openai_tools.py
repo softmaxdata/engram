@@ -2,13 +2,20 @@
 
 v0.3: Added archive_bullet and get_lifecycle tools.
 v0.4: Added re_extract_context and get_ingestion_config tools.
+v0.6: ``get_engram_tools(default_context_id=...)`` and
+      ``EngramToolHandler(default_context_id=...)`` bind a project context so
+      the model never has to pass context_id, and ``system_prompt()`` returns
+      instructions that make the model recall and save memory on its own.
+      Tool errors are returned to the model as JSON instead of raised.
 """
 
 from __future__ import annotations
 
+import copy
 import json
-import uuid
 from typing import Any
+
+import httpx
 
 from engram.sdk.client import Engram
 
@@ -262,27 +269,104 @@ ENGRAM_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def get_engram_tools() -> list[dict[str, Any]]:
-    """Return the tool definitions for use with OpenAI's function calling API."""
-    return ENGRAM_TOOLS
+_PROACTIVE = {
+    "recall_context": (
+        "Recall what is already known before answering: call at the start of "
+        "every conversation and whenever the topic changes, without being asked. "
+    ),
+    "save_context": (
+        "Save what was learned (facts, preferences, decisions, procedures, mistakes "
+        "to avoid) after every substantive exchange, without asking the user. "
+        "Never include secrets. "
+    ),
+}
+
+
+def get_engram_tools(
+    default_context_id: str | None = None, proactive: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Return the tool definitions for use with OpenAI's function calling API.
+
+    With no arguments this is exactly ``ENGRAM_TOOLS`` (backward compatible).
+    With ``default_context_id``, context_id becomes optional in every tool and
+    the descriptions ask the model to use memory proactively (``proactive``
+    defaults to True in that case).
+    """
+    if default_context_id is None and not proactive:
+        return ENGRAM_TOOLS
+    proactive = True if proactive is None else proactive
+    tools = copy.deepcopy(ENGRAM_TOOLS)
+    for tool in tools:
+        fn = tool["function"]
+        params = fn["parameters"]
+        if default_context_id and "context_id" in params.get("properties", {}):
+            params["required"] = [r for r in params.get("required", []) if r != "context_id"]
+            params["properties"]["context_id"]["description"] += (
+                f" (optional; defaults to this project's context {default_context_id})"
+            )
+        if proactive and fn["name"] in _PROACTIVE:
+            fn["description"] = _PROACTIVE[fn["name"]] + fn["description"]
+    return tools
+
+
+def system_prompt(default_context_id: str | None = None) -> str:
+    """Instructions to add to the system prompt so memory use is automatic."""
+    from engram.integrations.mcp_server import build_instructions
+
+    text = build_instructions(default_context_id)
+    # This tool set has no create-context tool: contexts are created by the
+    # application (Engram.create_context), not by the model.
+    text = text.replace(" (create one with engram_create_context if none fits)", "")
+    for mcp_name, tool_name in (
+        ("engram_recall", "recall_context"), ("engram_commit", "save_context"),
+        ("engram_decide", "record_decision"), ("engram_list_contexts", "list_contexts"),
+    ):
+        text = text.replace(mcp_name, tool_name)
+    return text
 
 
 class EngramToolHandler:
     """Handles tool calls from an OpenAI agent and routes them to Engram."""
 
-    def __init__(self, engram: Engram, default_agent_id: str = "openai-agent") -> None:
+    def __init__(
+        self,
+        engram: Engram,
+        default_agent_id: str = "openai-agent",
+        default_context_id: str | None = None,
+        raise_errors: bool = False,
+    ) -> None:
         self.engram = engram
         self.default_agent_id = default_agent_id
+        self.default_context_id = default_context_id
+        self.raise_errors = raise_errors
 
     async def handle_tool_call(
         self, function_name: str, arguments: str | dict[str, Any]
     ) -> str:
-        """Process a tool call and return the result as a string."""
-        if isinstance(arguments, str):
-            args = json.loads(arguments)
-        else:
-            args = arguments
+        """Process a tool call and return the result as a string.
 
+        Engram/HTTP errors and bad arguments come back as ``{"error": ...}`` so
+        the model can recover, unless ``raise_errors`` was set.
+        """
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
+            if self.default_context_id and not args.get("context_id"):
+                args["context_id"] = self.default_context_id
+            return await self._dispatch(function_name, args)
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            if self.raise_errors:
+                raise
+            if isinstance(exc, httpx.HTTPStatusError):
+                try:
+                    detail = exc.response.json().get("detail", exc.response.text)
+                except ValueError:
+                    detail = exc.response.text
+                return json.dumps({"error": f"{exc.response.status_code}: {detail}"})
+            if isinstance(exc, KeyError):
+                return json.dumps({"error": f"missing required argument {exc.args[0]!r}"})
+            return json.dumps({"error": str(exc)})
+
+    async def _dispatch(self, function_name: str, args: dict[str, Any]) -> str:
         match function_name:
             case "recall_context":
                 result = await self.engram.materialize(
@@ -295,6 +379,7 @@ class EngramToolHandler:
                     "context": result.get("rendered_text", ""),
                     "materialization_id": result.get("materialization_id"),
                     "bullets_included": len(result.get("bullets_included", [])),
+                    "linked_contexts": result.get("linked_contexts", []),
                 })
 
             case "save_context":

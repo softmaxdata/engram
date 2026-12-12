@@ -25,6 +25,7 @@ from engram.core.models import (
     ReExtractionRequest,
     ReExtractionResult,
 )
+from engram.core.similarity import validated_cosine_similarity
 from engram.storage.base import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,36 @@ class ReExtractionEngine:
 
         all_operations: list[DeltaOperation] = []
 
+        # Re-extraction must be idempotent: an insight already present in the
+        # context (from an earlier re-extraction, another activity, or this
+        # run) is not added again. activity.bullet_ids_produced only lists the
+        # original extraction, so comparing against it alone duplicated new
+        # insights on every non-dry run.
+        current = await self.storage.list_bullets(context_id)
+        # (bullet id or None for insights added in this run, content key, vector)
+        known: list[tuple[str | None, str, list[float] | None]] = [
+            (b.id, b.content.strip().casefold(), b.embedding or None) for b in current
+        ]
+        dedup_threshold = getattr(
+            getattr(self.curator, "ingestion_config", None), "curator_dedup_threshold", 0.92,
+        )
+
+        def is_known(op: DeltaOperation, replaced: set[str]) -> bool:
+            # Bullets this same extraction removes don't count: the refined
+            # insight replaces them, and dropping it as "known" would lose
+            # both the original and its replacement.
+            key = (op.content or "").strip().casefold()
+            for bullet_id, content, vector in known:
+                if bullet_id is not None and bullet_id in replaced:
+                    continue
+                if content == key:
+                    return True
+                if op.embedding and vector:
+                    sim = validated_cosine_similarity(op.embedding, vector)
+                    if sim is not None and sim >= dedup_threshold:
+                        return True
+            return False
+
         for activity in activities:
             if not activity.raw_input:
                 continue
@@ -105,9 +136,12 @@ class ReExtractionEngine:
             )
 
             # Get the bullets that were originally produced from this activity
-            old_bullets = await self.storage.get_bullets_by_ids(
-                context_id, activity.bullet_ids_produced
-            )
+            old_bullets = [
+                b for b in await self.storage.get_bullets_by_ids(
+                    context_id, activity.bullet_ids_produced
+                )
+                if b.is_active and not b.is_archived
+            ]
 
             # Curator compares new extraction against old bullets
             deltas = await self.curator.curate_re_extraction(
@@ -116,7 +150,17 @@ class ReExtractionEngine:
                 context_id=context_id,
             )
 
-            all_operations.extend(deltas.operations)
+            replaced = {
+                op.target_id for op in deltas.operations
+                if op.op_type == DeltaOpType.REMOVE_BULLET and op.target_id
+            }
+            for op in deltas.operations:
+                if op.op_type == DeltaOpType.ADD_BULLET:
+                    if is_known(op, replaced):
+                        continue
+                    known.append((None, (op.content or "").strip().casefold(),
+                                  op.embedding or None))
+                all_operations.append(op)
 
         if request.dry_run:
             return self._build_preview(all_operations, activities)

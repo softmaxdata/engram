@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -12,10 +13,10 @@ from engram.core.models import (
     AddConceptRequest,
     BulletType,
     CommitRequest,
+    ConceptType,
     ConsolidateRequest,
     ConsolidationConfig,
     ContentType,
-    ConceptType,
     CreateContextRequest,
     EdgeType,
     ExecutionFeedback,
@@ -26,6 +27,11 @@ from engram.core.models import (
     RecordDecisionRequest,
     RelationshipInput,
 )
+
+if TYPE_CHECKING:
+    from engram.sdk.auto import MemorySession
+
+ACTOR_HEADER = "X-Engram-Actor"
 
 
 class ContextHandle:
@@ -47,14 +53,31 @@ class Engram:
         url: str = "http://localhost:5820",
         api_key: str | None = None,
         timeout: float = 30.0,
+        actor: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        """
+        api_key: the server's ENGRAM_API_TOKEN (or an Engram Cloud key).
+        actor: who is acting (e.g. "alice"); required to write to team contexts
+            that have maintainers. Defaults to the ENGRAM_ACTOR env var.
+        transport: custom httpx transport, e.g. httpx.ASGITransport(app) for
+            in-process use.
+        """
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        actor = actor or os.environ.get("ENGRAM_ACTOR")
+        if actor:
+            headers[ACTOR_HEADER] = actor
+        self.actor = actor
+        kwargs: dict[str, Any] = {}
+        if transport is not None:
+            kwargs["transport"] = transport
         self._client = httpx.AsyncClient(
             base_url=url.rstrip("/"),
             headers=headers,
             timeout=timeout,
+            **kwargs,
         )
 
     async def close(self) -> None:
@@ -74,13 +97,21 @@ class Engram:
         intent: dict[str, Any],
         description: str = "",
         owner: str = "default",
+        linked_context_ids: list[str] | None = None,
+        maintainers: list[str] | None = None,
     ) -> ContextHandle:
-        """Create a new context with an intent anchor."""
+        """Create a new context with an intent anchor.
+
+        linked_context_ids: team contexts recalled (read-only) with this one.
+        maintainers: if set, only these actors may write to the new context.
+        """
         req = CreateContextRequest(
             name=name,
             description=description,
             owner=owner,
             intent=IntentInput(**intent),
+            linked_context_ids=[str(c) for c in (linked_context_ids or [])],
+            maintainers=maintainers or [],
         )
         resp = await self._client.post(
             "/contexts", json=req.model_dump(mode="json")
@@ -108,6 +139,128 @@ class Engram:
         resp = await self._client.get(f"/contexts/{context_id}")
         resp.raise_for_status()
         return ContextHandle(resp.json())
+
+    async def update_context(
+        self,
+        context_id: uuid.UUID | str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        linked_context_ids: list[str] | None = None,
+        maintainers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Update context metadata, team links, or maintainers (v0.6)."""
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if description is not None:
+            body["description"] = description
+        if linked_context_ids is not None:
+            body["linked_context_ids"] = [str(c) for c in linked_context_ids]
+        if maintainers is not None:
+            body["maintainers"] = maintainers
+        resp = await self._client.patch(f"/contexts/{context_id}", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def link_context(
+        self, context_id: uuid.UUID | str, shared_context_id: uuid.UUID | str,
+    ) -> dict[str, Any]:
+        """Recall ``shared_context_id`` (e.g. a team playbook) along with this context."""
+        ctx = (await self.get_context(context_id)).raw
+        links = list(ctx.get("sharing", {}).get("linked_context_ids", []))
+        if str(shared_context_id) not in links:
+            links.append(str(shared_context_id))
+        return await self.update_context(context_id, linked_context_ids=links)
+
+    async def unlink_context(
+        self, context_id: uuid.UUID | str, shared_context_id: uuid.UUID | str,
+    ) -> dict[str, Any]:
+        ctx = (await self.get_context(context_id)).raw
+        links = [
+            c for c in ctx.get("sharing", {}).get("linked_context_ids", [])
+            if c != str(shared_context_id)
+        ]
+        return await self.update_context(context_id, linked_context_ids=links)
+
+    # ── Memory packs (v0.6) ────────────────────────────────────────────
+
+    async def export_pack(
+        self,
+        context_id: uuid.UUID | str,
+        bullet_types: list[str] | None = None,
+        sections: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Export a context's curated memory as a portable pack (JSON dict)."""
+        params: list[tuple[str, str]] = [("bullet_types", t) for t in bullet_types or []]
+        params += [("sections", s) for s in sections or []]
+        resp = await self._client.get(f"/contexts/{context_id}/export", params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def import_pack(
+        self,
+        context_id: uuid.UUID | str,
+        pack: dict[str, Any],
+        prune: bool = True,
+        import_core_memory: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Import — or re-import to pull updates — a pack into a context."""
+        resp = await self._client.post(
+            f"/contexts/{context_id}/import",
+            json={"pack": pack, "prune": prune,
+                  "import_core_memory": import_core_memory, "dry_run": dry_run},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def import_markdown(
+        self,
+        context_id: uuid.UUID | str,
+        markdown: str,
+        pack_id: str | None = None,
+        name: str | None = None,
+        prune: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Turn a Markdown playbook/brand guide into bullets (no LLM call)."""
+        resp = await self._client.post(
+            f"/contexts/{context_id}/import-markdown",
+            json={"markdown": markdown, "pack_id": pack_id, "name": name,
+                  "prune": prune, "dry_run": dry_run},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_context_from_pack(
+        self,
+        pack: dict[str, Any],
+        name: str | None = None,
+        owner: str = "default",
+        maintainers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            "/contexts/from-pack",
+            json={"pack": pack, "name": name, "owner": owner,
+                  "maintainers": maintainers or []},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    # ── Automatic memory (v0.6) ────────────────────────────────────────
+
+    def session(
+        self,
+        context_id: uuid.UUID | str,
+        agent_id: str = "sdk",
+        **options: Any,
+    ) -> MemorySession:
+        """Return a :class:`~engram.sdk.auto.MemorySession` that recalls before
+        turns and saves conversations automatically. See engram.sdk.auto."""
+        from engram.sdk.auto import MemorySession
+
+        return MemorySession(self, context_id, agent_id=agent_id, **options)
 
     # ── Ingestion ──────────────────────────────────────────────────────
 
@@ -431,6 +584,29 @@ class Engram:
         )
         resp.raise_for_status()
         return resp.json()["context"]
+
+    async def recall_full(
+        self,
+        context_id: uuid.UUID | str,
+        query: str,
+        token_budget: int = 2000,
+        target_model: str = "claude",
+        include_linked: bool = True,
+    ) -> dict[str, Any]:
+        """Recall returning ``{"context", "materialization_id", "bullets_included"}``.
+
+        Pass materialization_id to the next commit (with feedback) to close
+        the reconsolidation loop. Servers older than 0.6 return only "context".
+        """
+        req = RecallRequest(
+            query=query, token_budget=token_budget, target_model=target_model,
+            include_linked=include_linked,
+        )
+        resp = await self._client.post(
+            f"/contexts/{context_id}/recall", json=req.model_dump(mode="json"),
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     # ── Lifecycle (v0.3) ────────────────────────────────────────────────
 

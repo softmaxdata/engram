@@ -10,6 +10,15 @@ services:
       ENGRAM_LLM_API_KEY: ${ENGRAM_LLM_API_KEY:-}
       ENGRAM_EMBEDDING_MODEL: ${ENGRAM_EMBEDDING_MODEL:-text-embedding-3-small}
       ENGRAM_EMBEDDING_API_KEY: ${ENGRAM_EMBEDDING_API_KEY:-}
+      ENGRAM_LLM_API_BASE: ${ENGRAM_LLM_API_BASE:-}
+      ENGRAM_EMBEDDING_API_BASE: ${ENGRAM_EMBEDDING_API_BASE:-}
+      # 0.6 access & automation. Set ENGRAM_API_TOKEN before exposing the port.
+      ENGRAM_API_TOKEN: ${ENGRAM_API_TOKEN:-}
+      ENGRAM_AUTO_CONSOLIDATE_EVERY: ${ENGRAM_AUTO_CONSOLIDATE_EVERY:-0}
+      ENGRAM_MCP_HTTP: ${ENGRAM_MCP_HTTP:-true}
+      ENGRAM_MCP_AGENT_ID: ${ENGRAM_MCP_AGENT_ID:-mcp-http}
+      ENGRAM_MCP_ACTOR: ${ENGRAM_MCP_ACTOR:-}
+      ENGRAM_PUBLIC_URL: ${ENGRAM_PUBLIC_URL:-}
     depends_on:
       postgres:
         condition: service_healthy

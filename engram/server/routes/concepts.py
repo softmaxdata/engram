@@ -12,6 +12,7 @@ from engram.core.models import (
     ConceptNode,
     RecordDecisionRequest,
 )
+from engram.server.security import require_write
 
 router = APIRouter()
 
@@ -21,10 +22,7 @@ async def add_concept(
     context_id: uuid.UUID, req: AddConceptRequest, request: Request
 ) -> AddConceptResponse:
     """Directly add a concept to the graph (no LLM extraction)."""
-    storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     concept = ConceptNode(
         type=req.type,
@@ -73,6 +71,7 @@ async def invalidate_concept(
     context_id: uuid.UUID, concept_id: uuid.UUID, request: Request
 ) -> dict:
     """Soft-delete a concept by marking it invalid."""
+    await require_write(request, context_id)
     graph = request.app.state.graph
     invalidated = await graph.invalidate_concepts(
         context_id, [concept_id], "Manually invalidated via API"
@@ -87,10 +86,7 @@ async def record_decision(
     context_id: uuid.UUID, req: RecordDecisionRequest, request: Request
 ) -> dict:
     """Record a decision explicitly as a DECISION concept."""
-    storage = request.app.state.storage
-    ctx = await storage.get_context(context_id)
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
+    await require_write(request, context_id)
 
     ingestion = request.app.state.ingestion
     concept_id, _ = await ingestion.record_decision(

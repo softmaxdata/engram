@@ -71,6 +71,18 @@ class StorageBackend(abc.ABC):
     async def delete_context(self, context_id: uuid.UUID) -> None:
         """Hard-delete a context and all associated data."""
 
+    async def mark_consolidated(self, context_id: str, when: datetime) -> None:
+        """Record when consolidation (forgetting-curve decay) last ran.
+
+        Optional: backends that do not track it keep working, and decay is
+        then measured from each bullet's last recall as before 0.6.
+        """
+        return None
+
+    async def count_activities(self, context_id: str) -> int:
+        """Count ledger entries for a context."""
+        return len(await self.list_activities(uuid.UUID(context_id), limit=1_000_000))
+
     @abc.abstractmethod
     async def update_core_memory(
         self, context_id: str, core_memory: str
@@ -167,6 +179,21 @@ class StorageBackend(abc.ABC):
         self, context_id: str, limit: int = 50, offset: int = 0
     ) -> list[DeltaBatch]:
         """List delta batches for a context, newest first."""
+
+    async def delta_batch_trigger_exists(self, context_id: str, trigger: str) -> bool:
+        """Whether a delta batch with this trigger exists (e.g. a rollback marker).
+
+        Backends should answer with one indexed query; this fallback pages
+        through the history.
+        """
+        offset, page = 0, 200
+        while True:
+            batches = await self.list_delta_batches(context_id, limit=page, offset=offset)
+            if any(b.trigger == trigger for b in batches):
+                return True
+            if len(batches) < page:
+                return False
+            offset += page
 
     # ── Materialization Tracking (v0.2) ────────────────────────────────
 

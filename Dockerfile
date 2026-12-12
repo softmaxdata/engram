@@ -14,7 +14,7 @@ COPY pyproject.toml .
 COPY engram/ engram/
 
 # Install the package
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[mcp]"
 
 EXPOSE 5820
 

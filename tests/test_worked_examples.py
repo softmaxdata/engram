@@ -17,11 +17,9 @@ import json
 import pytest
 
 from engram.core.config import IngestionConfig
-from engram.core.ingestion import IngestionEngine, ReflectorEngine
+from engram.core.ingestion import IngestionEngine
 from engram.core.materialization import MaterializationEngine
 from engram.core.models import (
-    Activity,
-    BulletType,
     ContentType,
     Context,
     IntentAnchor,
@@ -57,10 +55,14 @@ class ScriptedLLM(LLMAdapter):
         # Token-bucket embedding: each word maps to one of 64 dimensions.
         # At 64 dims, disjoint word sets are nearly orthogonal so the cosine
         # threshold behaves like it would in a real embedding model.
+        # crc32, not hash(): hash() is salted per process, so two unrelated
+        # words would now and then share a bucket and make a test flaky.
+        import math
+        import zlib
+
         vec = [0.0] * 64
         for word in text.lower().split():
-            vec[hash(word) % 64] += 1.0
-        import math
+            vec[zlib.crc32(word.encode()) % 64] += 1.0
         norm = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / norm for x in vec]
 

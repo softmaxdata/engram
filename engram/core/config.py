@@ -55,9 +55,13 @@ class Settings(BaseSettings):
 
     llm_model: str = "anthropic/claude-sonnet-4-20250514"
     llm_api_key: str = ""
+    # Base URL for an OpenAI-compatible endpoint, a LiteLLM proxy/gateway or
+    # a remote Ollama (e.g. http://gateway:4000 or http://ollama:11434).
+    llm_api_base: str = ""
 
     embedding_model: str = "text-embedding-3-small"
     embedding_api_key: str = ""
+    embedding_api_base: str = ""
 
     # v0.4: Ingestion pipeline configuration
     reflector_model: str = "claude-haiku-4-5"
@@ -69,6 +73,25 @@ class Settings(BaseSettings):
     # v0.5: validity gate (off by default — see IngestionConfig)
     enable_validity_gate: bool = False
     validity_gate_model: str = "claude-haiku-4-5"
+
+    # v0.6: shared API token. When set, every request except /health must send
+    # "Authorization: Bearer <token>". Set this before exposing the server
+    # beyond localhost (e.g. to ChatGPT or Claude.ai through a tunnel).
+    api_token: str = ""
+
+    # v0.6: run consolidation automatically after every N commits to a context
+    # (0 = never; consolidation can still be triggered via the API).
+    auto_consolidate_every: int = 0
+
+    # v0.6: serve the MCP tools over streamable HTTP at /mcp (needs the [mcp]
+    # extra). mcp_actor is the X-Engram-Actor used for writes made through it.
+    mcp_http: bool = True
+    mcp_agent_id: str = "mcp-http"
+    mcp_actor: str = ""
+
+    # v0.6: public base URL advertised in the ChatGPT Actions OpenAPI spec
+    # (defaults to the URL the spec was requested from).
+    public_url: str = ""
 
 
 @lru_cache

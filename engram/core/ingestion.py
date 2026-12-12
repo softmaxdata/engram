@@ -14,7 +14,9 @@ import hashlib
 import json
 import logging
 import math
+import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -68,6 +70,25 @@ _cap_core_memory = cap_core_memory
 # ── Reflector ──────────────────────────────────────────────────────────────
 
 
+# Cosine similarity at which an insight is a copy of a linked (team) memory
+# without asking the judge.
+_LINKED_IDENTICAL_SIMILARITY = 0.97
+
+_STOPWORDS = frozenset(
+    "a an and are as at be by for from has have in is it its of on or that the this to "
+    "was were will with every each all any our we they their its before after".split()
+)
+
+
+def _content_words(text: str) -> list[str]:
+    words = []
+    for word in re.findall(r"[a-z0-9$%]+", text.lower()):
+        if word in _STOPWORDS:
+            continue
+        words.append(re.sub(r"(ing|ed|es|s)$", "", word) or word)
+    return words
+
+
 REFLECTOR_SYSTEM_PROMPT = """\
 You are the Reflector in a brain-inspired memory system. Your job is to analyze
 raw input and extract structured insights. You do NOT decide what to store —
@@ -88,6 +109,12 @@ For each insight:
   prefix the content with "At {timestamp}, {actor}" when classifying as episodic
 - Suggest a section grouping
 - Rate novelty (0-1, how new vs existing context)
+
+If the existing context lists "Shared team knowledge", that knowledge is already
+stored and recalled for this context. Do NOT extract it again, restate it, or
+paraphrase or combine its rules into new insights, even when the raw input
+repeats or applies it. Extract only what is specific and new: for example, the
+client's own facts, or a decision to deviate from a shared rule.
 
 You will also see the current CORE MEMORY — a short, always-in-context running
 summary of who, what, and where this context is. If — and only if — there is a
@@ -263,12 +290,20 @@ class CuratorEngine:
         reflection: Reflection,
         agent_id: str | None = None,
         session_id: str | None = None,
+        linked_bullets: list[Bullet] | None = None,
     ) -> DeltaBatch:
-        """Given a Reflection, produce delta operations."""
+        """Given a Reflection, produce delta operations.
+
+        ``linked_bullets`` are memories of linked (shared team) contexts. An
+        insight that restates one of them is dropped: the shared copy is
+        recalled anyway, and a local copy would go stale when it is edited.
+        """
         existing_bullets = await self.storage.list_bullets(context_id)
         operations: list[DeltaOperation] = []
 
         for insight in reflection.new_insights:
+            if linked_bullets and await self._restates_linked(insight, linked_bullets):
+                continue
             op = await self._process_insight(
                 context_id, insight, existing_bullets, agent_id, session_id
             )
@@ -415,6 +450,78 @@ class CuratorEngine:
             add_ops_with_idx[j][0] for j in rejected_judge_indices
         }
         return [op for i, op in enumerate(ops) if i not in rejected_op_positions]
+
+    async def _restates_linked(
+        self, insight: ReflectionInsight, linked_bullets: list[Bullet],
+    ) -> bool:
+        text = insight.content.strip().lower()
+        if any(b.content.strip().lower() == text for b in linked_bullets):
+            return True
+        try:
+            embedding = await self.llm.embed(insight.content)
+        except Exception:
+            return False
+        # Embeddings alone decide only near-identical text. A team rule plus a
+        # short client-specific clause ("... except for Acme") also scores
+        # high, so anything less than near-identical goes to the judge, which
+        # keeps exceptions and deviations.
+        band_floor = min(self.ingestion_config.curator_dedup_threshold, 0.85)
+        similar: list[Bullet] = []
+        for bullet in linked_bullets:
+            score = validated_cosine_similarity(embedding, bullet.embedding)
+            if score is None:
+                continue
+            if score >= _LINKED_IDENTICAL_SIMILARITY:
+                logger.debug("Skipping insight restating linked memory: %s", text[:60])
+                return True
+            if score >= band_floor:
+                similar.append(bullet)
+        return await self._judge_restatement(insight, linked_bullets, similar)
+
+    async def _judge_restatement(
+        self, insight: ReflectionInsight, linked_bullets: list[Bullet],
+        similar: list[Bullet] | None = None,
+    ) -> bool:
+        """Ask the slow-path model about paraphrases that embeddings miss.
+
+        Consulted when a shared rule is similar by embedding (``similar``) or
+        its words largely reappear in the insight. Fails open (keeps the
+        insight) on any error or doubt, so a
+        client-specific exception or deviation is never lost.
+        """
+        words = set(_content_words(insight.content))
+        candidates = list(similar or [])
+        for bullet in linked_bullets:
+            if bullet in candidates:
+                continue
+            rule = set(_content_words(bullet.content))
+            if rule and len(rule & words) / len(rule) >= 0.6:
+                candidates.append(bullet)
+        if not candidates:
+            return False
+        rules = "\n".join(f"- {b.content}" for b in candidates[:5])
+        prompt = (
+            f"Shared team rules (already stored and recalled):\n{rules}\n\n"
+            f"New insight: {insight.content}\n\n"
+            "Does the new insight only restate or apply one of the shared rules, adding "
+            "nothing specific (no client-specific fact, exception, deviation, date, name "
+            "or number that is absent from the rule)? Answer JSON: "
+            '{"restates": true} or {"restates": false}.'
+        )
+        try:
+            raw = await complete_with_model(
+                self.llm, model=self.ingestion_config.curator_slow_path_model,
+                prompt=prompt, system="You compare memory items. Answer only JSON.",
+                temperature=0.0, max_tokens=50, response_format="json",
+            )
+            verdict = json.loads(raw) if isinstance(raw, str) else raw
+            restates = isinstance(verdict, dict) and verdict.get("restates") is True
+        except Exception as exc:
+            logger.debug("Restatement check failed, keeping insight: %s", exc)
+            return False
+        if restates:
+            logger.debug("Skipping insight judged a restatement: %s", insight.content[:60])
+        return restates
 
     async def _process_insight(
         self,
@@ -727,6 +834,9 @@ class IngestionEngine:
         self.reflector = ReflectorEngine(llm, config=self.ingestion_config)
         self.curator = CuratorEngine(storage, llm, ingestion_config=self.ingestion_config)
         self.delta_engine = DeltaEngine(storage)
+        # v0.6: optional synchronous callback(context_id) after each persisted
+        # commit; the server uses it to schedule automatic consolidation.
+        self.on_commit: Callable[[str], None] | None = None
 
     async def commit(
         self,
@@ -745,6 +855,28 @@ class IngestionEngine:
         If materialization_id is provided, triggers reconsolidation.
         v0.4: Dedup by hash, raw input preservation, extraction metadata.
         """
+        batch, _activity_id = await self.commit_with_activity(
+            context_id, agent_id, content, content_type=content_type,
+            session_id=session_id, feedback=feedback,
+            materialization_id=materialization_id, domain_tags=domain_tags,
+            source_model=source_model,
+        )
+        return batch
+
+    async def commit_with_activity(
+        self,
+        context_id: uuid.UUID,
+        agent_id: str,
+        content: str,
+        content_type: ContentType = ContentType.CONVERSATION,
+        session_id: uuid.UUID | None = None,
+        feedback: ExecutionFeedback | None = None,
+        materialization_id: str | None = None,
+        domain_tags: list[str] | None = None,
+        source_model: str | None = None,
+    ) -> tuple[DeltaBatch, uuid.UUID]:
+        """Like :meth:`commit`, also returning the ledger activity id of this
+        commit (or of the earlier identical commit it deduplicated to)."""
         ctx_id_str = str(context_id)
 
         # v0.4: Dedup check — skip if identical raw input already processed
@@ -768,13 +900,22 @@ class IngestionEngine:
                         materialization_id, feedback, expected_context_id=ctx_id_str,
                         agent_id=agent_id, session_id=session_id,
                     )
-                return existing_batch
+                return existing_batch, existing_activity.id
 
         # Build context summary + load core memory for the Reflector
         existing_bullets = await self.storage.list_bullets(ctx_id_str)
         summary = self._summarize_bullets(existing_bullets) if existing_bullets else None
         existing_context = await self.storage.get_context(context_id)
         existing_core_memory = existing_context.core_memory if existing_context else ""
+        linked_bullets = await self._linked_bullets(existing_context)
+        if linked_bullets:
+            shared = self._summarize_bullets(linked_bullets)
+            summary = (
+                (summary + "\n\n" if summary else "")
+                + "Shared team knowledge (already stored in linked contexts and recalled "
+                "automatically; do NOT extract it again, even when the conversation "
+                "repeats it):\n" + shared
+            )
 
         # Phase 1: Reflect (using CANONICAL model from config)
         reflection = await self.reflector.reflect(
@@ -785,11 +926,15 @@ class IngestionEngine:
         )
 
         # Phase 2: Curate
+        curate_kwargs: dict[str, Any] = {}
+        if linked_bullets:  # only when needed: custom curators may predate it
+            curate_kwargs["linked_bullets"] = linked_bullets
         batch = await self.curator.curate(
             context_id=ctx_id_str,
             reflection=reflection,
             agent_id=agent_id,
             session_id=str(session_id) if session_id else None,
+            **curate_kwargs,
         )
 
         # Phase 2.5: Append a core memory update op if the Reflector proposed one.
@@ -816,7 +961,7 @@ class IngestionEngine:
         except Exception as exc:
             logger.warning("Raw-input embedding failed (worked-example retrieval disabled for this commit): %s", exc)
 
-        async def persist_commit(batch: DeltaBatch) -> tuple[DeltaBatch, bool]:
+        async def persist_commit(batch: DeltaBatch) -> tuple[DeltaBatch, bool, uuid.UUID]:
             async with capacity_checked_transaction(self.storage, ctx_id_str) as tx:
                 # Another worker may have committed this input while reflection
                 # ran. Serialize the final hash check with graph + ledger writes.
@@ -824,7 +969,7 @@ class IngestionEngine:
                 if prior is not None and prior.delta_batch_id:
                     existing = await tx.get_delta_batch(prior.delta_batch_id)
                     if existing is not None:
-                        return existing, False
+                        return existing, False, prior.id
                 if self.lock_manager is not None:
                     self._revalidate_deltas(batch)
                 batch = await DeltaEngine(tx).apply_batch(batch)
@@ -861,13 +1006,13 @@ class IngestionEngine:
                     raw_input_embedding=raw_input_embedding,
                 )
                 await tx.add_activity(context_id, activity)
-                return batch, True
+                return batch, True, activity.id
 
         if self.lock_manager is not None:
             async with self.lock_manager.acquire(ctx_id_str):
-                batch, persisted = await persist_commit(batch)
+                batch, persisted, activity_id = await persist_commit(batch)
         else:
-            batch, persisted = await persist_commit(batch)
+            batch, persisted, activity_id = await persist_commit(batch)
 
         # Reconsolidation: if this commit references a materialization, update
         # bullet stats via a delta batch (audit-clean, rollback-able).
@@ -893,7 +1038,13 @@ class IngestionEngine:
                 },
             )
 
-        return batch
+        if persisted and self.on_commit is not None:
+            try:
+                self.on_commit(ctx_id_str)
+            except Exception as exc:  # never fail a durable commit on a hook
+                logger.warning("on_commit hook failed: %s", exc)
+
+        return batch, activity_id
 
     async def add_bullet_directly(
         self,
@@ -1102,6 +1253,21 @@ class IngestionEngine:
                 seen_targets.add(target)
             valid_ops.append(op)
         batch.operations = valid_ops
+
+    async def _linked_bullets(self, ctx: Any) -> list[Bullet]:
+        """Active memories of the contexts this one links to (one level)."""
+        if ctx is None:
+            return []
+        sharing = getattr(ctx, "sharing", None)
+        linked: list[Bullet] = []
+        for linked_id in getattr(sharing, "linked_context_ids", None) or []:
+            if linked_id == str(ctx.id):
+                continue
+            try:
+                linked.extend(await self.storage.list_bullets(linked_id))
+            except Exception as exc:  # a missing link must never block a commit
+                logger.debug("Skipping linked context %s: %s", linked_id, exc)
+        return linked
 
     @staticmethod
     def _summarize_bullets(bullets: list[Bullet]) -> str:

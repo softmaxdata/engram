@@ -17,15 +17,14 @@ from __future__ import annotations
 import json
 import math
 import uuid
+import zlib
 
 import pytest
 
-from engram.core.config import IngestionConfig
 from engram.core.delta import DeltaEngine
 from engram.core.ingestion import (
-    CuratorEngine,
-    IngestionEngine,
     REFLECTOR_SYSTEM_PROMPT,
+    CuratorEngine,
 )
 from engram.core.models import (
     Bullet,
@@ -60,7 +59,7 @@ class FixedEmbeddingLLM(LLMAdapter):
         # default: deterministic word-bucket embedding
         vec = [0.0] * 32
         for w in text.lower().split():
-            vec[hash(w) % 32] += 1.0
+            vec[zlib.crc32(w.encode()) % 32] += 1.0
         n = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / n for x in vec]
 

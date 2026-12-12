@@ -192,6 +192,11 @@ class Bullet(BaseModel):
     lifecycle_state: LifecycleState = LifecycleState.ACTIVE
     archive_reason: str | None = None
 
+    # v0.6: stable identity of an imported bullet ("<pack_id>:<source_bullet_id>").
+    # Lets a memory pack be re-imported (pulled) idempotently: changed bullets
+    # are updated in place and their usage stats survive the sync.
+    origin: str | None = None
+
     @property
     def hit_rate(self) -> float:
         if self.recall_count == 0:
@@ -275,6 +280,8 @@ class DeltaOperation(BaseModel):
     agent_id: str | None = None
     previous_state: dict[str, Any] | None = None
     rollback_state: dict[str, Any] | None = None
+    # v0.6: provenance for ADD_BULLET ops produced by a memory-pack import.
+    origin: str | None = None
 
 
 class DeltaBatch(BaseModel):
@@ -420,7 +427,11 @@ class CapacityStatus(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def pressure_level(self) -> Literal["normal", "high", "critical", "full"]:
-        pct = self.capacity_percent
+        # Use the exact ratio: the rounded capacity_percent reports 99.95% as
+        # 100.0, which would refuse writes while slots are still free.
+        if self.max_active_bullets == 0:
+            return "full"
+        pct = self.active_bullet_count / self.max_active_bullets * 100
         if pct >= 100:
             return "full"
         if pct >= 95:
@@ -574,6 +585,28 @@ class Activity(BaseModel):
 # ── Context (Top-Level Container) ─────────────────────────────────────────
 
 
+class SharingConfig(BaseModel):
+    """v0.6: how a context participates in team-shared memory.
+
+    linked_context_ids: other contexts (typically a team "playbook") whose
+        memory is included read-only whenever this context is recalled. Links
+        are one level deep — a linked context's own links are not followed.
+    maintainers: actors allowed to write to this context. Empty means anyone
+        may write (the pre-0.6 behavior). When non-empty, writes must carry an
+        ``X-Engram-Actor`` header naming a maintainer. This is a guardrail
+        against accidental writes, not authentication: put the server behind
+        ``ENGRAM_API_TOKEN`` or an auth proxy before exposing it.
+    """
+
+    linked_context_ids: list[str] = Field(default_factory=list)
+    maintainers: list[str] = Field(default_factory=list)
+
+    def allows_write(self, actor: str | None) -> bool:
+        if not self.maintainers:
+            return True
+        return actor is not None and actor in self.maintainers
+
+
 CORE_MEMORY_MAX_TOKENS = 512  # Mem-α: bounded always-in-context summary slot.
 
 
@@ -620,6 +653,9 @@ class Context(BaseModel):
     # v0.3 lifecycle configuration
     lifecycle_config: LifecycleConfig = Field(default_factory=LifecycleConfig)
 
+    # v0.6 team sharing: linked (inherited) contexts and write maintainers
+    sharing: SharingConfig = Field(default_factory=SharingConfig)
+
     # v0.2 health metrics (populated by storage queries)
     total_bullets: int = 0
     avg_salience: float = 0.0
@@ -642,6 +678,9 @@ class CreateContextRequest(BaseModel):
     description: str = ""
     owner: str = "default"
     intent: IntentInput
+    # v0.6 team sharing (optional; defaults keep the pre-0.6 behavior)
+    linked_context_ids: list[str] = Field(default_factory=list)
+    maintainers: list[str] = Field(default_factory=list)
 
 
 class CreateContextResponse(BaseModel):
@@ -651,6 +690,16 @@ class CreateContextResponse(BaseModel):
     owner: str
     intent: IntentAnchor
     created_at: datetime
+    sharing: SharingConfig = Field(default_factory=SharingConfig)
+
+
+class UpdateContextRequest(BaseModel):
+    """v0.6: partial update of mutable context metadata. Omitted fields are kept."""
+
+    name: str | None = None
+    description: str | None = None
+    linked_context_ids: list[str] | None = None
+    maintainers: list[str] | None = None
 
 
 class ContextListItem(BaseModel):
@@ -664,6 +713,7 @@ class ContextListItem(BaseModel):
     schema_count: int = 0
     created_at: datetime
     updated_at: datetime
+    sharing: SharingConfig = Field(default_factory=SharingConfig)
 
 
 class CommitRequest(BaseModel):
@@ -757,6 +807,9 @@ class MaterializeRequest(BaseModel):
     # (legacy greedy behavior); 0.7 mixes in diversity (the default).
     mmr_lambda: float = Field(default=0.7, ge=0.0, le=1.0)
 
+    # v0.6: also recall (read-only) from the context's linked team contexts.
+    include_linked: bool = True
+
 
 class MaterializeResponse(BaseModel):
     materialization_id: str
@@ -766,12 +819,14 @@ class MaterializeResponse(BaseModel):
     schemas_included: list[str] = Field(default_factory=list)
     token_count: int
     coverage_score: float
+    linked_contexts: list[str] = Field(default_factory=list)
 
 
 class RecallRequest(BaseModel):
     query: str
     token_budget: int = 2000
     target_model: str = "claude"
+    include_linked: bool = True
 
 
 class InvalidateRequest(BaseModel):
@@ -854,6 +909,65 @@ class ReExtractionResult(BaseModel):
     delta_batches_applied: list[str] = Field(default_factory=list)
     new_extraction_model: str
     duration_seconds: float
+
+
+# ── Memory Packs (v0.6) ──────────────────────────────────────────────────
+
+
+PACK_FORMAT = "engram-pack"
+PACK_FORMAT_VERSION = 1
+
+
+class PackBullet(BaseModel):
+    """A portable bullet. ``id`` only needs to be stable within its pack."""
+
+    id: str
+    content: str
+    section: str = "general"
+    bullet_type: BulletType = BulletType.FACT
+    salience: float = Field(default=0.5, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class MemoryPack(BaseModel):
+    """A portable, model-agnostic snapshot of a context's curated memory.
+
+    Packs carry no embeddings (they are re-computed by the importing server's
+    embedding model) and no usage statistics (those are local learning).
+    """
+
+    format: Literal["engram-pack"] = PACK_FORMAT
+    format_version: int = PACK_FORMAT_VERSION
+    pack_id: str
+    name: str
+    description: str = ""
+    objective: str = ""
+    success_criteria: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    core_memory: str = ""
+    bullets: list[PackBullet] = Field(default_factory=list)
+    exported_at: datetime = Field(default_factory=_utcnow)
+
+
+class ImportPackRequest(BaseModel):
+    pack: MemoryPack
+    # Remove previously imported bullets of this pack that the new pack no
+    # longer contains (mirror the source). Local bullets are never touched.
+    prune: bool = True
+    # Replace this context's core memory with the pack's (when non-empty).
+    import_core_memory: bool = False
+    dry_run: bool = False
+
+
+class ImportPackResult(BaseModel):
+    context_id: str
+    pack_id: str
+    added: int = 0
+    updated: int = 0
+    removed: int = 0
+    unchanged: int = 0
+    delta_batch_id: str | None = None
+    dry_run: bool = False
 
 
 # ── Configuration ──────────────────────────────────────────────────────────

@@ -96,7 +96,7 @@ class ConsolidationEngine:
         capacity = await self.storage.get_capacity_status(
             context_id, lifecycle_config.max_active_bullets
         )
-        if capacity.pressure_level in ("high", "critical"):
+        if capacity.pressure_level in ("high", "critical", "full"):
             config = self._make_aggressive(config, lifecycle_config)
             report.mode = "aggressive"
             logger.info(
@@ -115,7 +115,9 @@ class ConsolidationEngine:
         report.schemas_formed = await self._induce_schemas(context_id, config)
 
         # Phase 4: Archive stale bullets
-        report.archived = await self._archive_stale(context_id, config)
+        # Per-context lifecycle settings govern archiving unless the caller
+        # explicitly overrode the thresholds for this run.
+        report.archived = await self._archive_stale(context_id, config, lifecycle_config)
 
         # Phase 5: Purge expired archives
         report.purged = await self._purge_expired(context_id, lifecycle_config)
@@ -183,12 +185,29 @@ class ConsolidationEngine:
             bullets = await self._locked_active_bullets(tx, context_id)
             decayed_count = 0
             now = _utcnow()
+            try:
+                ctx = await tx.get_context(uuid.UUID(context_id))
+            except ValueError:
+                ctx = None
+            # Decay already applied up to the previous run must not be applied
+            # again; the checkpoint is committed atomically with the decay.
+            last_decay = ctx.last_consolidation if ctx is not None else None
 
             for bullet in bullets:
-                reference_time = bullet.last_recalled_at or bullet.created_at
-                days_since_active = max(0, (now - reference_time).total_seconds() / 86400)
-
-                if days_since_active <= 1:
+                # Spaced-repetition grace: recently recalled memories don't decay.
+                last_active = bullet.last_recalled_at or bullet.created_at
+                if (now - last_active).total_seconds() <= 86400:
+                    continue
+                # Decay only for the time elapsed since this bullet's salience
+                # was last written (by a previous decay, reconsolidation or
+                # edit). Measuring from creation on every run compounded the
+                # decay: three runs on the same day cut salience three times.
+                checkpoint = max(
+                    t for t in (bullet.created_at, bullet.last_recalled_at, last_decay)
+                    if t is not None
+                )
+                days_since_active = max(0.0, (now - checkpoint).total_seconds() / 86400)
+                if days_since_active <= 0:
                     continue
 
                 bt = bullet.bullet_type.value if hasattr(bullet.bullet_type, 'value') else str(bullet.bullet_type)
@@ -202,11 +221,16 @@ class ConsolidationEngine:
                 new_salience = bullet.salience * (decay_rate ** days_since_active)
                 new_salience = max(config.min_salience, new_salience)
 
-                if abs(new_salience - bullet.salience) > 0.001:
+                # Always persist a decrease: the checkpoint below advances on
+                # every run, so skipping "tiny" changes (frequent runs, e.g.
+                # auto-consolidation) would silently discard decay for good.
+                if new_salience < bullet.salience:
                     bullet.salience = new_salience
                     await tx.update_bullet(bullet)
                     decayed_count += 1
 
+            if ctx is not None:
+                await tx.mark_consolidated(context_id, now)
             return decayed_count
 
     async def _semantic_dedup(
@@ -233,10 +257,22 @@ class ConsolidationEngine:
                     sim = validated_cosine_similarity(bullet_a.embedding, bullet_b.embedding)
                     if sim is None or sim < config.dedup_threshold:
                         continue
-                    keep, remove = (
-                        (bullet_a, bullet_b) if bullet_a.salience >= bullet_b.salience
-                        else (bullet_b, bullet_a)
-                    )
+                    # Bullets imported from a memory pack are owned by the
+                    # pack: removing one would make the next pull re-add it
+                    # (and the next consolidation merge it again, forever).
+                    # So two pack bullets are never merged, and a pack bullet
+                    # always survives a merge with a local one.
+                    if bullet_a.origin and bullet_b.origin:
+                        continue
+                    if bullet_a.origin or bullet_b.origin:
+                        keep, remove = (
+                            (bullet_a, bullet_b) if bullet_a.origin else (bullet_b, bullet_a)
+                        )
+                    else:
+                        keep, remove = (
+                            (bullet_a, bullet_b) if bullet_a.salience >= bullet_b.salience
+                            else (bullet_b, bullet_a)
+                        )
                     operations.append(DeltaOperation(
                         op_type=DeltaOpType.MERGE_BULLETS,
                         target_ids=[keep.id, remove.id],
@@ -326,7 +362,8 @@ class ConsolidationEngine:
         return schemas_formed
 
     async def _archive_stale(
-        self, context_id: str, config: ConsolidationConfig
+        self, context_id: str, config: ConsolidationConfig,
+        lifecycle: LifecycleConfig | None = None,
     ) -> int:
         """Move very low-salience bullets to cold storage.
 
@@ -335,6 +372,19 @@ class ConsolidationEngine:
         in archive_days_threshold+ days AND not a DECISION or PRINCIPLE type.
         v0.3: Uses storage.archive_bullet() for proper lifecycle state transitions.
         """
+        lifecycle = lifecycle or LifecycleConfig()
+        explicit = config.model_fields_set
+        salience_threshold = (
+            config.archive_salience_threshold
+            if "archive_salience_threshold" in explicit
+            else lifecycle.archive_salience_below
+        )
+        days_threshold = (
+            config.archive_days_threshold
+            if "archive_days_threshold" in explicit
+            else lifecycle.archive_after_days
+        )
+        protected = set(lifecycle.protected_types)
         async with self.storage.transaction(context_id) as tx:
             bullets = await self._locked_active_bullets(tx, context_id)
             archived_count = 0
@@ -342,15 +392,15 @@ class ConsolidationEngine:
 
             for bullet in bullets:
                 bt = bullet.bullet_type.value if hasattr(bullet.bullet_type, 'value') else str(bullet.bullet_type)
-                if bt in ("decision", "principle"):
+                if bt in protected:
                     continue
 
-                if bullet.salience >= config.archive_salience_threshold:
+                if bullet.salience >= salience_threshold:
                     continue
 
                 reference_time = bullet.last_recalled_at or bullet.created_at
                 days_inactive = (now - reference_time).total_seconds() / 86400
-                if days_inactive < config.archive_days_threshold:
+                if days_inactive < days_threshold:
                     continue
 
                 success = await tx.archive_bullet(
@@ -447,14 +497,27 @@ class ConsolidationEngine:
         config: ConsolidationConfig, lifecycle: LifecycleConfig
     ) -> ConsolidationConfig:
         """Return an aggressive consolidation config for high-pressure situations."""
+        base_days = (
+            config.archive_days_threshold
+            if "archive_days_threshold" in config.model_fields_set
+            else lifecycle.archive_after_days
+        )
+        base_salience = (
+            config.archive_salience_threshold
+            if "archive_salience_threshold" in config.model_fields_set
+            else lifecycle.archive_salience_below
+        )
         return ConsolidationConfig(
             fast_decay_rate=config.fast_decay_rate,
             slow_decay_rate=config.slow_decay_rate,
             min_salience=config.min_salience,
             dedup_threshold=lifecycle.aggressive_dedup_threshold,
             schema_min_instances=lifecycle.aggressive_schema_min_instances,
-            archive_salience_threshold=lifecycle.aggressive_archive_salience,
-            archive_days_threshold=max(7, config.archive_days_threshold // 2),
+            # Never less aggressive than the context's normal thresholds.
+            archive_salience_threshold=max(
+                lifecycle.aggressive_archive_salience, base_salience,
+            ),
+            archive_days_threshold=min(base_days, max(7, base_days // 2)),
             consolidation_trigger=config.consolidation_trigger,
         )
 
